@@ -1,0 +1,4161 @@
+// Assay — a testing toolkit for Cave programs.
+//
+// `cave test FILE` runs every `fn test_NAME() -> bool` and reports only
+// whether it returned `true`. Assay supplies what goes between: assertions
+// that record what differed, golden files, generators with shrinking for
+// property-style tests, and micro-benchmark measurement.
+//
+// Cave has no closures, traits or panics, so nothing here takes a callback
+// and nothing unwinds. Every part is a small value the test owns and a
+// protocol of plain calls:
+//
+//     fn test_total() -> bool {
+//         var t = assay::begin("total")
+//         assay::eq_i64(&mut t, total(&items), 42, "sum of quantities")
+//         assay::eq_str(&mut t, &rendered, "apple=3 pear=5", "rendering")
+//         return assay::end(&t)
+//     }
+//
+// An assertion returns whether it held and, when it did not, records a
+// description of the difference in the `Check`. `end` prints the report of
+// every failed assertion and returns the verdict. `ok` asks for the verdict
+// so far, for a test that should stop at its first failure.
+//
+// A property test is a loop the test writes; the `Prop` value hands out the
+// cases, records every random choice, and on a failure replays the loop body
+// on smaller and smaller recorded choices until the failing case is locally
+// minimal:
+//
+//     var p = assay::prop_begin("reverse twice", 200)
+//     while assay::prop_next(&mut p) {
+//         let xs = assay::gen_i64s(&mut p, -100, 100, 50)
+//         assay::prop_result(&mut p, same(&xs, &reversed(&reversed(&xs))))
+//     }
+//     return assay::prop_end(&p)
+//
+// A benchmark is the same shape:
+//
+//     var b = assay::bench_begin("sort 1000")
+//     while assay::bench_running(&mut b) { ...work... }
+//     assay::bench_report(&b, &mut out)
+//
+// Report text is built in byte buffers (`report_to`, `prop_report_to`,
+// `bench_report`), so a program can test or redirect it; `end` and
+// `prop_end` write it to standard output, which `cave test` shows for a
+// failing test.
+//
+// The environment variables `ASSAY_UPDATE` (rewrite golden files) and
+// `ASSAY_SEED` (seed of property tests) are read from `/proc/self/environ`,
+// because Cave has no environment API; that mechanism is Linux-only, and on
+// a system without the file both variables read as unset.
+
+use std::Option
+use std::Result
+use std::append_str
+use std::append_bytes
+use std::append_byte_slice
+use std::append_i64_decimal
+
+// ---------------------------------------------------------------------------
+// Integer helpers
+// ---------------------------------------------------------------------------
+
+fn max_i64() -> i64 {
+    return 9223372036854775807
+}
+
+fn min_i64() -> i64 {
+    let m: i64 = -9223372036854775807
+    return m - 1
+}
+
+// `a < b` reading both as unsigned 64-bit numbers.
+fn ult(a: i64, b: i64) -> bool {
+    return (a ^ min_i64()) < (b ^ min_i64())
+}
+
+// `a <= b` reading both as unsigned 64-bit numbers.
+fn ule(a: i64, b: i64) -> bool {
+    return (a ^ min_i64()) <= (b ^ min_i64())
+}
+
+// `x` shifted right by one bit, filling with zero.
+fn half(x: i64) -> i64 {
+    return (x >> 1) & max_i64()
+}
+
+// Whether `a - b` leaves the `i64` range.
+fn sub_overflows(a: i64, b: i64) -> bool {
+    let d = a - b
+    return (a ^ b) < 0 && (a ^ d) < 0
+}
+
+fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers
+// ---------------------------------------------------------------------------
+
+fn hex_digit(n: i32) -> u8 {
+    if n < 10 {
+        return (48 + n) as u8
+    }
+    return (55 + n) as u8
+}
+
+fn put_hex_byte(out: &mut bytes, c: u8) {
+    push(out, '\\')
+    push(out, 'x')
+    push(out, hex_digit((c as i32) >> 4))
+    push(out, hex_digit((c as i32) & 15))
+}
+
+// The length of the well-formed UTF-8 sequence starting at `text[i]`
+// (1 to 4), or 0 when the bytes there are not one: a stray continuation
+// byte, an overlong form, a surrogate, a value above U+10FFFF or a
+// sequence cut short by `end`.
+fn utf8_len(text: &[u8], i: i32, end: i32) -> i32 {
+    let c = text[i] as i32
+    if c < 128 {
+        return 1
+    }
+    if c < 194 || c > 244 {
+        return 0
+    }
+    var need = 1
+    var low = 128
+    var high = 191
+    if c >= 240 {
+        need = 3
+        if c == 240 {
+            low = 144
+        }
+        if c == 244 {
+            high = 143
+        }
+    } else if c >= 224 {
+        need = 2
+        if c == 224 {
+            low = 160
+        }
+        if c == 237 {
+            high = 159
+        }
+    }
+    if i + need >= end {
+        return 0
+    }
+    let second = text[i + 1] as i32
+    if second < low || second > high {
+        return 0
+    }
+    for k in 2..need + 1 {
+        let b = text[i + k] as i32
+        if b < 128 || b > 191 {
+            return 0
+        }
+    }
+    return need + 1
+}
+
+// Append the display form of the unit starting at `text[i]` and return how
+// many bytes of `text` it covers. `cols` grows by the columns appended.
+fn put_unit(out: &mut bytes, text: &[u8], i: i32, end: i32, cols: &mut i32) -> i32 {
+    let c = text[i]
+    if c == '\n' {
+        append_str(out, "\\n")
+        *cols = *cols + 2
+        return 1
+    }
+    if c == '\r' {
+        append_str(out, "\\r")
+        *cols = *cols + 2
+        return 1
+    }
+    if c == '\t' {
+        append_str(out, "\\t")
+        *cols = *cols + 2
+        return 1
+    }
+    if c == 0 {
+        append_str(out, "\\0")
+        *cols = *cols + 2
+        return 1
+    }
+    if c == '\\' {
+        append_str(out, "\\\\")
+        *cols = *cols + 2
+        return 1
+    }
+    if c == '"' {
+        append_str(out, "\\\"")
+        *cols = *cols + 2
+        return 1
+    }
+    if c >= 32 && c < 127 {
+        push(out, c)
+        *cols = *cols + 1
+        return 1
+    }
+    if c >= 128 {
+        let n = utf8_len(text, i, end)
+        // U+0080 to U+009F are control characters: keep them visible.
+        if n > 1 && !(c == 194 && text[i + 1] < 160) {
+            append_byte_slice(out, text[i:i + n])
+            *cols = *cols + 1
+            return n
+        }
+    }
+    put_hex_byte(out, c)
+    *cols = *cols + 4
+    return 1
+}
+
+/// Append `text` with everything a terminal would hide or mangle made visible. Printable ASCII and well-formed UTF-8 are copied; `\n`, `\r`, `\t`, NUL, `\` and `"` become `\n`, `\r`, `\t`, `\0`, `\\` and `\"`; every other byte (control characters, DEL, C1 controls, bytes that are not valid UTF-8) becomes `\xHH` with upper-case hex. Linear time.
+pub fn escape(text: &[u8], out: &mut bytes) {
+    var cols = 0
+    var i = 0
+    let n = len(text)
+    while i < n {
+        i = i + put_unit(out, text, i, n, &mut cols)
+    }
+}
+
+// Append `"..."` holding at most `max` bytes of `text`, escaped, and the
+// full length when it was cut.
+fn put_quoted(out: &mut bytes, text: &[u8], max: i32) {
+    let n = len(text)
+    let shown = min_i32(n, max)
+    push(out, '"')
+    escape(text[0:shown], out)
+    push(out, '"')
+    if shown < n {
+        append_str(out, "... (")
+        append_i64_decimal(out, n as i64)
+        append_str(out, " bytes)")
+    }
+}
+
+fn put_indent(out: &mut bytes, n: i32) {
+    for i in 0..n {
+        push(out, ' ')
+    }
+}
+
+// The indentation of the detail lines under a numbered failure.
+fn detail_indent() -> i32 {
+    return 7
+}
+
+fn put_count(out: &mut bytes, n: i64, one: &str, many: &str) {
+    append_i64_decimal(out, n)
+    push(out, ' ')
+    if n == 1 {
+        append_str(out, one)
+    } else {
+        append_str(out, many)
+    }
+}
+
+fn put_bool(out: &mut bytes, v: bool) {
+    if v {
+        append_str(out, "true")
+    } else {
+        append_str(out, "false")
+    }
+}
+
+// Append `text`, each line of it indented by `indent` spaces.
+fn put_indented(out: &mut bytes, text: &[u8], indent: i32) {
+    var at_start = true
+    for c in text {
+        if at_start {
+            put_indent(out, indent)
+            at_start = false
+        }
+        push(out, c)
+        if c == '\n' {
+            at_start = true
+        }
+    }
+    if !at_start {
+        push(out, '\n')
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The environment
+// ---------------------------------------------------------------------------
+
+/// Copy the value of the environment variable `name` into `out` (replacing its contents) and return `true`, or return `false` and leave `out` empty when it is not set. The environment is read from `/proc/self/environ` (the variables the process started with), which exists on Linux only; elsewhere, or when the file cannot be read, every variable is unset. One file read per call.
+pub fn env_get(name: &str, out: &mut bytes) -> bool {
+    *out = seq_new()
+    let n = len(name)
+    if n == 0 {
+        return false
+    }
+    match fs::read_all("/proc/self/environ") {
+        Ok(env) => {
+            let total = len(env)
+            var start = 0
+            while start < total {
+                var end = start
+                while end < total && env[end] != 0 {
+                    end = end + 1
+                }
+                if end - start > n && env[start + n] == '=' && std::bytes_eq_str(env[start:start + n], name) {
+                    append_byte_slice(out, env[start + n + 1:end])
+                    return true
+                }
+                start = end + 1
+            }
+            return false
+        }
+        Err(e) => {
+            return false
+        }
+    }
+}
+
+/// Whether the environment variable `name` is switched on: set, not empty and not `0`. See `env_get` for where the environment comes from.
+pub fn env_flag(name: &str) -> bool {
+    var v: bytes = seq_new()
+    if !env_get(name, &mut v) {
+        return false
+    }
+    if len(v) == 0 {
+        return false
+    }
+    return !std::bytes_eq_str(&v, "0")
+}
+
+// ---------------------------------------------------------------------------
+// Check: the record of one test
+// ---------------------------------------------------------------------------
+
+/// The record of one test: how many assertions ran, how many failed, and the rendered description of the first failures. Make one with `begin`, pass it as `&mut` to every assertion, and finish with `end`. Fields worth reading: `checks` (assertions run), `failed` (assertions that did not hold), `rows` and `rows_failed` (table rows seen and rows with a failure), `golden_written` (golden files rewritten in update mode). The other fields belong to Assay.
+pub struct Check {
+    name: bytes,
+    checks: i64,
+    failed: i64,
+    shown: i32,
+    limit: i32,
+    log: bytes,
+    section: bytes,
+    in_row: bool,
+    row: i64,
+    row_label: bytes,
+    row_failed: bool,
+    rows: i64,
+    rows_failed: i64,
+    notes: bytes,
+    notes_shown: i32,
+    notes_dropped: i32,
+    child: i32,
+    child_errno: i32,
+    child_path: bytes,
+    forks: i32,
+    golden_written: i32,
+}
+
+/// Start the record of a test called `name` (any text; it heads the report). Nothing is printed until `end`.
+pub fn begin(name: &str) -> Check {
+    return Check {
+        name: std::bytes_from_str(name),
+        checks: 0,
+        failed: 0,
+        shown: 0,
+        limit: 5,
+        log: seq_new(),
+        section: seq_new(),
+        in_row: false,
+        row: 0,
+        row_label: seq_new(),
+        row_failed: false,
+        rows: 0,
+        rows_failed: 0,
+        notes: seq_new(),
+        notes_shown: 0,
+        notes_dropped: 0,
+        child: 0,
+        child_errno: 0,
+        child_path: seq_new(),
+        forks: 0,
+        golden_written: 0,
+    }
+}
+
+/// Set how many failures are described in full (default 5; a value below 1 is taken as 1). Later failures are only counted, so a broken table test prints a few screens, not megabytes.
+pub fn set_limit(t: &mut Check, n: i32) {
+    t.limit = max_i32(n, 1)
+}
+
+/// Whether every assertion so far held. Use it to stop a test at its first failure: `if !assay::ok(&t) { return assay::end(&t) }`.
+pub fn ok(t: &Check) -> bool {
+    return t.failed == 0
+}
+
+/// The number of assertions that have failed so far.
+pub fn failures(t: &Check) -> i64 {
+    return t.failed
+}
+
+/// Append the report of the test to `out`. For a passing test that is one line, `assay: NAME: ok (N checks)`. For a failing one it is a heading with the counts, then each described failure (numbered, with its section and row, what was checked and how the values differ, then any notes), then a line for failures beyond the limit, the row summary of a table test, and notes that no failure consumed. The text depends only on the calls made, so it can be compared byte for byte.
+pub fn report_to(t: &Check, out: &mut bytes) {
+    append_str(out, "assay: ")
+    append_bytes(out, &t.name)
+    if t.failed == 0 {
+        append_str(out, ": ok (")
+        put_count(out, t.checks, "check", "checks")
+        append_str(out, ")\n")
+        return
+    }
+    append_str(out, ": FAILED (")
+    append_i64_decimal(out, t.failed)
+    append_str(out, " of ")
+    put_count(out, t.checks, "check", "checks")
+    append_str(out, " failed)\n")
+    append_bytes(out, &t.log)
+    let hidden = t.failed - (t.shown as i64)
+    if hidden > 0 {
+        append_str(out, "  ... ")
+        put_count(out, hidden, "more failure", "more failures")
+        append_str(out, " not shown (limit ")
+        append_i64_decimal(out, t.limit as i64)
+        append_str(out, ")\n")
+    }
+    if t.rows > 0 {
+        append_str(out, "  rows: ")
+        append_i64_decimal(out, t.rows_failed)
+        append_str(out, " of ")
+        append_i64_decimal(out, t.rows)
+        append_str(out, " failed")
+        if hidden > 0 {
+            append_str(out, ", first ")
+            put_count(out, t.shown as i64, "failure", "failures")
+            append_str(out, " shown")
+        }
+        push(out, '\n')
+    }
+    if t.notes_shown < len(t.notes) {
+        append_str(out, "  notes:\n")
+        append_byte_slice(out, t.notes[t.notes_shown:])
+    }
+    if t.notes_dropped > 0 {
+        append_str(out, "  ... ")
+        put_count(out, t.notes_dropped as i64, "note", "notes")
+        append_str(out, " dropped (too many)\n")
+    }
+}
+
+/// Finish the test: return whether every assertion held, and when one did not, write the report (`report_to`) to standard output, where `cave test` shows it. A passing test prints nothing.
+pub fn end(t: &Check) -> bool {
+    if t.failed == 0 {
+        return true
+    }
+    var out: bytes = seq_new()
+    report_to(t, &mut out)
+    let w = fs::write_all(1, &out)
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Sections, rows and notes
+// ---------------------------------------------------------------------------
+
+fn drop_pending_notes(t: &mut Check) {
+    t.notes = seq_new()
+    t.notes_shown = 0
+}
+
+/// Name the part of the test that follows; failures there are tagged `[name]`. It ends any current row and discards notes no failure has used. An empty name removes the tag.
+pub fn section(t: &mut Check, name: &str) {
+    t.section = std::bytes_from_str(name)
+    t.in_row = false
+    t.row_label = seq_new()
+    drop_pending_notes(t)
+}
+
+fn start_row(t: &mut Check, index: i64) {
+    t.in_row = true
+    t.row = index
+    t.row_failed = false
+    t.rows = t.rows + 1
+    t.row_label = seq_new()
+    drop_pending_notes(t)
+}
+
+/// Start row `index` of a table-driven test: failures until the next `row` are tagged `[row INDEX]`, and the report ends with how many rows failed. Notes left by the previous row are discarded.
+pub fn row(t: &mut Check, index: i64) {
+    start_row(t, index)
+}
+
+/// `row` with a label (the row's input, usually) shown beside the index, escaped and cut to 48 bytes.
+pub fn row_label(t: &mut Check, index: i64, label: &[u8]) {
+    start_row(t, index)
+    append_bytes(&mut t.row_label, label)
+}
+
+/// `row_label` for a `str` label.
+pub fn row_str(t: &mut Check, index: i64, label: &str) {
+    start_row(t, index)
+    append_str(&mut t.row_label, label)
+}
+
+/// Start the next row, numbered from 0 by the count of rows started so far, with a `str` label. For helper functions called once per table row, which do not know their own index.
+pub fn next_row(t: &mut Check, label: &str) {
+    let index = t.rows
+    start_row(t, index)
+    append_str(&mut t.row_label, label)
+}
+
+/// `next_row` for a label in bytes.
+pub fn next_row_bytes(t: &mut Check, label: &[u8]) {
+    let index = t.rows
+    start_row(t, index)
+    append_bytes(&mut t.row_label, label)
+}
+
+/// Leave the current row: later failures carry no row tag. The row counts stay.
+pub fn rows_end(t: &mut Check) {
+    t.in_row = false
+    t.row_label = seq_new()
+    drop_pending_notes(t)
+}
+
+fn pending_note_limit() -> i32 {
+    return 4096
+}
+
+// Start a note line and say whether there is room for it.
+fn note_open(t: &mut Check) -> bool {
+    if len(t.notes) - t.notes_shown >= pending_note_limit() {
+        t.notes_dropped = t.notes_dropped + 1
+        return false
+    }
+    put_indent(&mut t.notes, detail_indent())
+    append_str(&mut t.notes, "note: ")
+    return true
+}
+
+/// Remember a line of context. Notes cost nothing visible while the test passes: they are printed under the next failure, or at the end of a failing report, and a new `row` or `section` discards the unused ones. At most about 4 kB of unused notes are kept; more are counted and dropped.
+pub fn note(t: &mut Check, text: &str) {
+    if note_open(t) {
+        append_str(&mut t.notes, text)
+        push(t.notes, '\n')
+    }
+}
+
+/// `note` with an integer value: `note: LABEL = VALUE`.
+pub fn note_i64(t: &mut Check, label: &str, value: i64) {
+    if note_open(t) {
+        append_str(&mut t.notes, label)
+        append_str(&mut t.notes, " = ")
+        append_i64_decimal(&mut t.notes, value)
+        push(t.notes, '\n')
+    }
+}
+
+/// `note` with a float value, printed as `print` would.
+pub fn note_f64(t: &mut Check, label: &str, value: f64) {
+    if note_open(t) {
+        append_str(&mut t.notes, label)
+        append_str(&mut t.notes, " = ")
+        std::append_f64(&mut t.notes, value)
+        push(t.notes, '\n')
+    }
+}
+
+/// `note` with a byte-string value, quoted, escaped and cut to 200 bytes.
+pub fn note_bytes(t: &mut Check, label: &str, value: &[u8]) {
+    if note_open(t) {
+        append_str(&mut t.notes, label)
+        append_str(&mut t.notes, " = ")
+        put_quoted(&mut t.notes, value, 200)
+        push(t.notes, '\n')
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recording a failure
+// ---------------------------------------------------------------------------
+
+// Count a failure. When it is one of the first `limit`, write its heading
+// (`  N) [section, row I: label] what: `) to the log and return true: the
+// caller appends a summary line and detail lines, then calls `close`.
+fn open(t: &mut Check, what: &str) -> bool {
+    t.failed = t.failed + 1
+    if t.in_row && !t.row_failed {
+        t.row_failed = true
+        t.rows_failed = t.rows_failed + 1
+    }
+    if t.shown >= t.limit {
+        return false
+    }
+    t.shown = t.shown + 1
+    var head: bytes = seq_new()
+    append_str(&mut head, "  ")
+    append_i64_decimal(&mut head, t.shown as i64)
+    append_str(&mut head, ") ")
+    let has_section = len(t.section) > 0
+    if has_section || t.in_row {
+        push(head, '[')
+        append_bytes(&mut head, &t.section)
+        if t.in_row {
+            if has_section {
+                append_str(&mut head, ", ")
+            }
+            append_str(&mut head, "row ")
+            append_i64_decimal(&mut head, t.row)
+            if len(t.row_label) > 0 {
+                append_str(&mut head, ": ")
+                let shown = min_i32(len(t.row_label), 48)
+                escape(t.row_label[0:shown], &mut head)
+                if shown < len(t.row_label) {
+                    append_str(&mut head, "...")
+                }
+            }
+        }
+        append_str(&mut head, "] ")
+    }
+    if len(what) > 0 {
+        append_str(&mut head, what)
+        append_str(&mut head, ": ")
+    }
+    append_bytes(&mut t.log, &head)
+    return true
+}
+
+// End a described failure: attach the notes not yet shown.
+fn close(t: &mut Check) {
+    let from = t.notes_shown
+    if from < len(t.notes) {
+        let pending = std::clone_bytes(t.notes[from:])
+        append_bytes(&mut t.log, &pending)
+        t.notes_shown = len(t.notes)
+    }
+}
+
+fn say(t: &mut Check, text: &str) {
+    append_str(&mut t.log, text)
+}
+
+// A detail line: indentation, a label, then the caller's value and newline.
+fn detail(t: &mut Check, label: &str) {
+    put_indent(&mut t.log, detail_indent())
+    append_str(&mut t.log, label)
+}
+
+fn detail_i64(t: &mut Check, label: &str, value: i64) {
+    detail(t, label)
+    append_i64_decimal(&mut t.log, value)
+    push(t.log, '\n')
+}
+
+fn detail_f64(t: &mut Check, label: &str, value: f64) {
+    detail(t, label)
+    std::append_f64(&mut t.log, value)
+    push(t.log, '\n')
+}
+
+fn detail_quoted(t: &mut Check, label: &str, value: &[u8], max: i32) {
+    detail(t, label)
+    put_quoted(&mut t.log, value, max)
+    push(t.log, '\n')
+}
+
+// ---------------------------------------------------------------------------
+// Plain conditions
+// ---------------------------------------------------------------------------
+
+/// Assert that `cond` is true. `what` names the thing checked in the report; every assertion takes it last and returns whether it held.
+pub fn check(t: &mut Check, cond: bool, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if cond {
+        return true
+    }
+    if open(t, what) {
+        say(t, "expected true, got false\n")
+        close(t)
+    }
+    return false
+}
+
+/// Assert that `cond` is false.
+pub fn is_false(t: &mut Check, cond: bool, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if !cond {
+        return true
+    }
+    if open(t, what) {
+        say(t, "expected false, got true\n")
+        close(t)
+    }
+    return false
+}
+
+/// Record a failure with the message `message`, for a path the test should not reach. Returns `false`.
+pub fn fail(t: &mut Check, message: &str) -> bool {
+    t.checks = t.checks + 1
+    if open(t, "") {
+        say(t, message)
+        say(t, "\n")
+        close(t)
+    }
+    return false
+}
+
+/// `fail` with a computed detail: the report line is `what: "DETAIL"`, the detail escaped and cut to 200 bytes. Returns `false`.
+pub fn fail_bytes(t: &mut Check, what: &str, detail_text: &[u8]) -> bool {
+    t.checks = t.checks + 1
+    if open(t, what) {
+        put_quoted(&mut t.log, detail_text, 200)
+        say(t, "\n")
+        close(t)
+    }
+    return false
+}
+
+/// Assert that two booleans are equal.
+pub fn eq_bool(t: &mut Check, got: bool, want: bool, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got == want {
+        return true
+    }
+    if open(t, what) {
+        say(t, "bool values differ\n")
+        detail(t, "got:  ")
+        put_bool(&mut t.log, got)
+        say(t, "\n")
+        detail(t, "want: ")
+        put_bool(&mut t.log, want)
+        say(t, "\n")
+        close(t)
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Integers
+// ---------------------------------------------------------------------------
+
+fn int_differs(t: &mut Check, got: i64, want: i64, what: &str, ty: &str) -> bool {
+    if open(t, what) {
+        say(t, ty)
+        say(t, " values differ\n")
+        detail_i64(t, "got:  ", got)
+        detail_i64(t, "want: ", want)
+        if !sub_overflows(got, want) {
+            detail(t, "diff: ")
+            if got > want {
+                say(t, "+")
+            }
+            append_i64_decimal(&mut t.log, got - want)
+            say(t, " (got - want)\n")
+        }
+        close(t)
+    }
+    return false
+}
+
+fn int_same(t: &mut Check, got: i64, what: &str, ty: &str) -> bool {
+    if open(t, what) {
+        say(t, "expected an ")
+        say(t, ty)
+        say(t, " other than ")
+        append_i64_decimal(&mut t.log, got)
+        say(t, "\n")
+        close(t)
+    }
+    return false
+}
+
+fn int_order(t: &mut Check, got: i64, bound: i64, what: &str, op: &str) -> bool {
+    if open(t, what) {
+        say(t, "expected got ")
+        say(t, op)
+        say(t, " bound\n")
+        detail_i64(t, "got:   ", got)
+        detail_i64(t, "bound: ", bound)
+        close(t)
+    }
+    return false
+}
+
+fn int_range(t: &mut Check, got: i64, low: i64, high: i64, what: &str) -> bool {
+    if open(t, what) {
+        say(t, "value out of range\n")
+        detail_i64(t, "got:  ", got)
+        detail_i64(t, "low:  ", low)
+        detail_i64(t, "high: ", high)
+        close(t)
+    }
+    return false
+}
+
+/// Assert `got == want` for `i64`. A failure shows both values and `got - want` (left out when the subtraction would overflow).
+pub fn eq_i64(t: &mut Check, got: i64, want: i64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got == want {
+        return true
+    }
+    return int_differs(t, got, want, what, "i64")
+}
+
+/// Assert `got != unwanted` for `i64`.
+pub fn ne_i64(t: &mut Check, got: i64, unwanted: i64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got != unwanted {
+        return true
+    }
+    return int_same(t, got, what, "i64")
+}
+
+/// Assert `got < bound` for `i64`.
+pub fn lt_i64(t: &mut Check, got: i64, bound: i64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got < bound {
+        return true
+    }
+    return int_order(t, got, bound, what, "<")
+}
+
+/// Assert `got <= bound` for `i64`.
+pub fn le_i64(t: &mut Check, got: i64, bound: i64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got <= bound {
+        return true
+    }
+    return int_order(t, got, bound, what, "<=")
+}
+
+/// Assert `got > bound` for `i64`.
+pub fn gt_i64(t: &mut Check, got: i64, bound: i64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got > bound {
+        return true
+    }
+    return int_order(t, got, bound, what, ">")
+}
+
+/// Assert `got >= bound` for `i64`.
+pub fn ge_i64(t: &mut Check, got: i64, bound: i64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got >= bound {
+        return true
+    }
+    return int_order(t, got, bound, what, ">=")
+}
+
+/// Assert `low <= got && got <= high` for `i64` (both ends included).
+pub fn in_range_i64(t: &mut Check, got: i64, low: i64, high: i64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got >= low && got <= high {
+        return true
+    }
+    return int_range(t, got, low, high, what)
+}
+
+/// Assert `got == want` for `i32`; see `eq_i64`.
+pub fn eq_i32(t: &mut Check, got: i32, want: i32, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got == want {
+        return true
+    }
+    return int_differs(t, got as i64, want as i64, what, "i32")
+}
+
+/// Assert `got != unwanted` for `i32`.
+pub fn ne_i32(t: &mut Check, got: i32, unwanted: i32, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got != unwanted {
+        return true
+    }
+    return int_same(t, got as i64, what, "i32")
+}
+
+/// Assert `got < bound` for `i32`.
+pub fn lt_i32(t: &mut Check, got: i32, bound: i32, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got < bound {
+        return true
+    }
+    return int_order(t, got as i64, bound as i64, what, "<")
+}
+
+/// Assert `got <= bound` for `i32`.
+pub fn le_i32(t: &mut Check, got: i32, bound: i32, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got <= bound {
+        return true
+    }
+    return int_order(t, got as i64, bound as i64, what, "<=")
+}
+
+/// Assert `got > bound` for `i32`.
+pub fn gt_i32(t: &mut Check, got: i32, bound: i32, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got > bound {
+        return true
+    }
+    return int_order(t, got as i64, bound as i64, what, ">")
+}
+
+/// Assert `got >= bound` for `i32`.
+pub fn ge_i32(t: &mut Check, got: i32, bound: i32, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got >= bound {
+        return true
+    }
+    return int_order(t, got as i64, bound as i64, what, ">=")
+}
+
+/// Assert `low <= got && got <= high` for `i32` (both ends included).
+pub fn in_range_i32(t: &mut Check, got: i32, low: i32, high: i32, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got >= low && got <= high {
+        return true
+    }
+    return int_range(t, got as i64, low as i64, high as i64, what)
+}
+
+/// Assert that two bytes are equal. A failure shows each as a number and as an escaped character.
+pub fn eq_u8(t: &mut Check, got: u8, want: u8, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got == want {
+        return true
+    }
+    if open(t, what) {
+        say(t, "u8 values differ\n")
+        var one: bytes = seq_new()
+        push(one, got)
+        detail(t, "got:  ")
+        append_i64_decimal(&mut t.log, got as i64)
+        say(t, " ")
+        put_quoted(&mut t.log, &one, 1)
+        say(t, "\n")
+        one[0] = want
+        detail(t, "want: ")
+        append_i64_decimal(&mut t.log, want as i64)
+        say(t, " ")
+        put_quoted(&mut t.log, &one, 1)
+        say(t, "\n")
+        close(t)
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Floats
+// ---------------------------------------------------------------------------
+
+fn is_nan(x: f64) -> bool {
+    return x != x
+}
+
+fn float_differs(t: &mut Check, got: f64, want: f64, allowed: f64, what: &str) -> bool {
+    if open(t, what) {
+        say(t, "f64 values differ\n")
+        detail_f64(t, "got:  ", got)
+        detail_f64(t, "want: ", want)
+        if !is_nan(got) && !is_nan(want) {
+            let error = std::fabs(got - want)
+            detail(t, "error: ")
+            std::append_f64(&mut t.log, error)
+            say(t, " absolute")
+            let scale = std::fmax(std::fabs(got), std::fabs(want))
+            if scale > 0.0 && error / scale == error / scale {
+                say(t, ", ")
+                std::append_f64(&mut t.log, error / scale)
+                say(t, " relative")
+            }
+            say(t, "; allowed ")
+            std::append_f64(&mut t.log, allowed)
+            say(t, "\n")
+        }
+        close(t)
+    }
+    return false
+}
+
+/// Assert that two `f64` are equal with no tolerance: `got == want`, or both NaN. So `0.0` equals `-0.0` and a NaN matches any NaN. A failure shows both values and the absolute and relative error.
+pub fn eq_f64(t: &mut Check, got: f64, want: f64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got == want || (is_nan(got) && is_nan(want)) {
+        return true
+    }
+    return float_differs(t, got, want, 0.0, what)
+}
+
+/// Assert `|got - want| <= tolerance` (an absolute tolerance). Equal values pass whatever the tolerance, so equal infinities do; two NaNs pass; a NaN against a number fails. A negative or NaN tolerance is taken as 0.
+pub fn near_f64(t: &mut Check, got: f64, want: f64, tolerance: f64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    var allowed = tolerance
+    if !(allowed >= 0.0) {
+        allowed = 0.0
+    }
+    if got == want || (is_nan(got) && is_nan(want)) {
+        return true
+    }
+    if std::fabs(got - want) <= allowed {
+        return true
+    }
+    return float_differs(t, got, want, allowed, what)
+}
+
+/// Assert that two `f64` agree to a relative tolerance with an absolute floor: `|got - want| <= max(absolute, relative * max(|got|, |want|))`. Equal values and two NaNs pass; negative or NaN tolerances are taken as 0. The failure shows the error and the bound that applied.
+pub fn close_f64(t: &mut Check, got: f64, want: f64, relative: f64, absolute: f64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got == want || (is_nan(got) && is_nan(want)) {
+        return true
+    }
+    var rel = relative
+    if !(rel >= 0.0) {
+        rel = 0.0
+    }
+    var allowed = absolute
+    if !(allowed >= 0.0) {
+        allowed = 0.0
+    }
+    let scaled = rel * std::fmax(std::fabs(got), std::fabs(want))
+    if scaled > allowed {
+        allowed = scaled
+    }
+    if std::fabs(got - want) <= allowed {
+        return true
+    }
+    return float_differs(t, got, want, allowed, what)
+}
+
+fn float_order(t: &mut Check, got: f64, bound: f64, what: &str, op: &str) -> bool {
+    if open(t, what) {
+        say(t, "expected got ")
+        say(t, op)
+        say(t, " bound\n")
+        detail_f64(t, "got:   ", got)
+        detail_f64(t, "bound: ", bound)
+        close(t)
+    }
+    return false
+}
+
+/// Assert `got < bound` for `f64`. A NaN on either side fails.
+pub fn lt_f64(t: &mut Check, got: f64, bound: f64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got < bound {
+        return true
+    }
+    return float_order(t, got, bound, what, "<")
+}
+
+/// Assert `got <= bound` for `f64`. A NaN on either side fails.
+pub fn le_f64(t: &mut Check, got: f64, bound: f64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got <= bound {
+        return true
+    }
+    return float_order(t, got, bound, what, "<=")
+}
+
+/// Assert `got > bound` for `f64`. A NaN on either side fails.
+pub fn gt_f64(t: &mut Check, got: f64, bound: f64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got > bound {
+        return true
+    }
+    return float_order(t, got, bound, what, ">")
+}
+
+/// Assert `got >= bound` for `f64`. A NaN on either side fails.
+pub fn ge_f64(t: &mut Check, got: f64, bound: f64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got >= bound {
+        return true
+    }
+    return float_order(t, got, bound, what, ">=")
+}
+
+/// Assert `low <= got && got <= high` for `f64`. A NaN anywhere fails.
+pub fn in_range_f64(t: &mut Check, got: f64, low: f64, high: f64, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if got >= low && got <= high {
+        return true
+    }
+    if open(t, what) {
+        say(t, "value out of range\n")
+        detail_f64(t, "got:  ", got)
+        detail_f64(t, "low:  ", low)
+        detail_f64(t, "high: ", high)
+        close(t)
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Line diff
+// ---------------------------------------------------------------------------
+
+// The lines of a text: `starts[i]` and `ends[i]` bound line `i`, the
+// terminating newline included in the range (so a last line without one is
+// different from the same line with one), and `hashes[i]` is its FNV-1a
+// hash, used to reject unequal lines quickly.
+struct Lines {
+    starts: [i32],
+    ends: [i32],
+    hashes: [i64],
+}
+
+fn split_lines(text: &[u8]) -> Lines {
+    var ls = Lines { starts: seq_new(), ends: seq_new(), hashes: seq_new() }
+    let n = len(text)
+    var start = 0
+    var h: i64 = -3750763034362895579
+    for i in 0..n {
+        let c = text[i]
+        h = (h ^ (c as i64)) * 1099511628211
+        if c == '\n' {
+            push(ls.starts, start)
+            push(ls.ends, i + 1)
+            push(ls.hashes, h)
+            start = i + 1
+            h = -3750763034362895579
+        }
+    }
+    if start < n {
+        push(ls.starts, start)
+        push(ls.ends, n)
+        push(ls.hashes, h)
+    }
+    return ls
+}
+
+fn same_line(a: &[u8], la: &Lines, i: i32, b: &[u8], lb: &Lines, j: i32) -> bool {
+    if la.hashes[i] != lb.hashes[j] {
+        return false
+    }
+    return std::bytes_eq(a[la.starts[i]:la.ends[i]], b[lb.starts[j]:lb.ends[j]])
+}
+
+// The most edits the minimal search may need before the diff falls back to
+// "replace the whole differing middle": it bounds memory (the square of this
+// many `i32`) and, with the cap on work, time.
+fn diff_max_edits(lines: i32) -> i32 {
+    var d = 1000
+    if lines > 20000 {
+        d = 20000000 / lines
+    }
+    if d < 1 {
+        d = 1
+    }
+    return d
+}
+
+// The edit script turning `a` (want) into `b` (got), one byte per step:
+// 0 keeps a line of both, 1 deletes a line of `a`, 2 inserts a line of `b`.
+// Myers' greedy algorithm on the lines between the common prefix and
+// suffix. Returns false when the minimal script was too long to search for
+// and the script is the fallback (delete the whole middle, insert the new).
+fn edit_script(a: &[u8], la: &Lines, b: &[u8], lb: &Lines, ops: &mut bytes) -> bool {
+    let na = len(la.starts)
+    let nb = len(lb.starts)
+    var pre = 0
+    while pre < na && pre < nb && same_line(a, la, pre, b, lb, pre) {
+        pre = pre + 1
+    }
+    var suf = 0
+    while suf < na - pre && suf < nb - pre && same_line(a, la, na - 1 - suf, b, lb, nb - 1 - suf) {
+        suf = suf + 1
+    }
+    let n = na - pre - suf
+    let m = nb - pre - suf
+    for i in 0..pre {
+        push(ops, 0)
+    }
+    var minimal = true
+    if n == 0 || m == 0 {
+        for i in 0..n {
+            push(ops, 1)
+        }
+        for i in 0..m {
+            push(ops, 2)
+        }
+    } else {
+        let max_d = min_i32(n + m, diff_max_edits(n + m))
+        // trace[d * d + (k + d)] is the furthest x on diagonal k after d edits.
+        var trace: [i32] = seq_new()
+        var found = -1
+        var d = 0
+        while d <= max_d && found < 0 {
+            let base = d * d
+            for fill in 0..2 * d + 1 {
+                push(trace, 0)
+            }
+            var k = -d
+            while k <= d {
+                var x = 0
+                if d > 0 {
+                    let prev = (d - 1) * (d - 1) + (d - 1)
+                    if k == -d || (k != d && trace[prev + k - 1] < trace[prev + k + 1]) {
+                        x = trace[prev + k + 1]
+                    } else {
+                        x = trace[prev + k - 1] + 1
+                    }
+                }
+                var y = x - k
+                while x < n && y < m && same_line(a, la, pre + x, b, lb, pre + y) {
+                    x = x + 1
+                    y = y + 1
+                }
+                trace[base + k + d] = x
+                if x >= n && y >= m {
+                    found = d
+                    break
+                }
+                k = k + 2
+            }
+            d = d + 1
+        }
+        if found < 0 {
+            minimal = false
+            for i in 0..n {
+                push(ops, 1)
+            }
+            for i in 0..m {
+                push(ops, 2)
+            }
+        } else {
+            // Walk back from the end, collecting the steps in reverse.
+            var rev: bytes = seq_new()
+            var x = n
+            var y = m
+            var e = found
+            while e > 0 {
+                let k = x - y
+                let prev = (e - 1) * (e - 1) + (e - 1)
+                var prev_k = k - 1
+                if k == -e || (k != e && trace[prev + k - 1] < trace[prev + k + 1]) {
+                    prev_k = k + 1
+                }
+                let prev_x = trace[prev + prev_k]
+                let prev_y = prev_x - prev_k
+                while x > prev_x && y > prev_y {
+                    push(rev, 0)
+                    x = x - 1
+                    y = y - 1
+                }
+                if x == prev_x {
+                    push(rev, 2)
+                    y = y - 1
+                } else {
+                    push(rev, 1)
+                    x = x - 1
+                }
+                e = e - 1
+            }
+            while x > 0 && y > 0 {
+                push(rev, 0)
+                x = x - 1
+                y = y - 1
+            }
+            var r = len(rev) - 1
+            while r >= 0 {
+                push(ops, rev[r])
+                r = r - 1
+            }
+        }
+    }
+    for i in 0..suf {
+        push(ops, 0)
+    }
+    return minimal
+}
+
+// One line of a diff: indentation, the marker, the line escaped and cut to
+// 120 bytes, and a second line when the text ends without a newline there.
+fn put_diff_line(out: &mut bytes, indent: i32, marker: &str, text: &[u8], start: i32, end: i32) {
+    put_indent(out, indent)
+    append_str(out, marker)
+    var stop = end
+    var terminated = false
+    if stop > start && text[stop - 1] == '\n' {
+        stop = stop - 1
+        terminated = true
+    }
+    let shown = min_i32(stop, start + 120)
+    escape(text[start:shown], out)
+    if shown < stop {
+        append_str(out, "...")
+    }
+    push(out, '\n')
+    if !terminated {
+        put_indent(out, indent)
+        append_str(out, "\\ no newline at end\n")
+    }
+}
+
+// Render the script as hunks with three lines of context, at most
+// `max_lines` lines of output, and return the number of changed lines.
+fn put_hunks(out: &mut bytes, indent: i32, a: &[u8], la: &Lines, b: &[u8], lb: &Lines, ops: &bytes, max_lines: i32) -> i32 {
+    let context = 3
+    let n = len(ops)
+    var changed = 0
+    for op in ops {
+        if op != 0 {
+            changed = changed + 1
+        }
+    }
+    var printed = 0
+    var hidden = 0
+    var i = 0
+    var ia = 0
+    var ib = 0
+    while i < n {
+        var c = i
+        while c < n && ops[c] == 0 {
+            c = c + 1
+        }
+        if c >= n {
+            break
+        }
+        let hunk_start = max_i32(i, c - context)
+        var last = c
+        var j = c + 1
+        while j < n && j - last <= 2 * context {
+            if ops[j] != 0 {
+                last = j
+            }
+            j = j + 1
+        }
+        let hunk_end = min_i32(n, last + 1 + context)
+        ia = ia + (hunk_start - i)
+        ib = ib + (hunk_start - i)
+        if printed < max_lines {
+            put_indent(out, indent)
+            append_str(out, "@@ want line ")
+            append_i64_decimal(out, (ia + 1) as i64)
+            append_str(out, ", got line ")
+            append_i64_decimal(out, (ib + 1) as i64)
+            append_str(out, " @@\n")
+            printed = printed + 1
+        } else {
+            hidden = hidden + 1
+        }
+        for q in hunk_start..hunk_end {
+            let op = ops[q]
+            let visible = printed < max_lines
+            if visible {
+                printed = printed + 1
+            } else {
+                hidden = hidden + 1
+            }
+            if op == 0 {
+                if visible {
+                    put_diff_line(out, indent, "  ", a, la.starts[ia], la.ends[ia])
+                }
+                ia = ia + 1
+                ib = ib + 1
+            } else if op == 1 {
+                if visible {
+                    put_diff_line(out, indent, "- ", a, la.starts[ia], la.ends[ia])
+                }
+                ia = ia + 1
+            } else {
+                if visible {
+                    put_diff_line(out, indent, "+ ", b, lb.starts[ib], lb.ends[ib])
+                }
+                ib = ib + 1
+            }
+        }
+        i = hunk_end
+    }
+    if hidden > 0 {
+        put_indent(out, indent)
+        append_str(out, "... ")
+        put_count(out, hidden as i64, "more diff line", "more diff lines")
+        append_str(out, " not shown\n")
+    }
+    return changed
+}
+
+fn put_line_diff(out: &mut bytes, indent: i32, want: &[u8], got: &[u8], max_lines: i32) -> i32 {
+    let la = split_lines(want)
+    let lb = split_lines(got)
+    var ops: bytes = seq_new()
+    let minimal = edit_script(want, &la, got, &lb, &mut ops)
+    if !minimal {
+        put_indent(out, indent)
+        append_str(out, "(the texts differ too much for a minimal diff)\n")
+    }
+    return put_hunks(out, indent, want, &la, got, &lb, &ops, max_lines)
+}
+
+/// Append a line-by-line diff of `want` and `got` to `out` and return the number of lines that differ (deleted plus inserted; 0, with nothing appended, when the texts are equal). Lines of `want` missing from `got` are marked `- `, lines only in `got` are marked `+ `, and three unchanged lines surround each change under a heading `@@ want line A, got line B @@`. Lines are escaped as by `escape` and cut to 120 bytes; a final line with no newline is followed by `\ no newline at end`; at most 200 lines are written. The diff is minimal (Myers' algorithm on lines, time O((N + D) * D) for N lines and D differences) while D is at most 1000 and N * D at most twenty million; beyond that the whole differing middle is shown as removed and added, and a first line says so.
+pub fn diff_lines(want: &[u8], got: &[u8], out: &mut bytes) -> i32 {
+    if std::bytes_eq(want, got) {
+        return 0
+    }
+    return put_line_diff(out, 0, want, got, 200)
+}
+
+// ---------------------------------------------------------------------------
+// Byte strings
+// ---------------------------------------------------------------------------
+
+// The offset of the first byte that differs, or the shorter length.
+fn first_diff(a: &[u8], b: &[u8]) -> i32 {
+    let n = min_i32(len(a), len(b))
+    for i in 0..n {
+        if a[i] != b[i] {
+            return i
+        }
+    }
+    return n
+}
+
+fn has_inner_newline(text: &[u8]) -> bool {
+    let n = len(text)
+    for i in 0..n - 1 {
+        if text[i] == '\n' {
+            return true
+        }
+    }
+    return false
+}
+
+// Append `text[start:end]` escaped. Returns the column (counted from the
+// first unit) of the unit holding offset `mark`, or the total width when
+// `mark` is not inside the range.
+fn put_window(out: &mut bytes, text: &[u8], start: i32, end: i32, mark: i32) -> i32 {
+    var cols = 0
+    var at = -1
+    var i = start
+    while i < end {
+        let before = cols
+        let used = put_unit(out, text, i, end, &mut cols)
+        if at < 0 && mark >= i && mark < i + used {
+            at = before
+        }
+        i = i + used
+    }
+    if at < 0 {
+        return cols
+    }
+    return at
+}
+
+// One side of a byte comparison: label, an ellipsis when the window does
+// not start at 0, the quoted window, an ellipsis when it stops early.
+fn put_side(out: &mut bytes, label: &str, text: &[u8], start: i32, mark: i32) -> i32 {
+    let n = len(text)
+    let from = min_i32(start, n)
+    let end = min_i32(n, start + 72)
+    put_indent(out, detail_indent())
+    append_str(out, label)
+    if start > 0 {
+        append_str(out, "...")
+    }
+    push(out, '"')
+    let col = put_window(out, text, from, max_i32(from, end), mark)
+    push(out, '"')
+    if end < n {
+        append_str(out, "...")
+    }
+    push(out, '\n')
+    return col
+}
+
+// The summary line and details of two unequal byte strings: where they
+// first differ, a window of both around that offset with a caret under the
+// first differing column, and a line diff when either has several lines.
+fn describe_bytes(out: &mut bytes, got: &[u8], want: &[u8]) {
+    let d = first_diff(got, want)
+    let multi = has_inner_newline(got) || has_inner_newline(want)
+    if d == len(got) && d < len(want) {
+        append_str(out, "got is a prefix of want: ")
+    } else if d == len(want) && d < len(got) {
+        append_str(out, "want is a prefix of got: ")
+    } else {
+        append_str(out, "bytes differ at offset ")
+        append_i64_decimal(out, d as i64)
+        if multi {
+            var line = 1
+            var col = 1
+            for i in 0..d {
+                if got[i] == '\n' {
+                    line = line + 1
+                    col = 1
+                } else {
+                    col = col + 1
+                }
+            }
+            append_str(out, " (line ")
+            append_i64_decimal(out, line as i64)
+            append_str(out, ", column ")
+            append_i64_decimal(out, col as i64)
+            append_str(out, ")")
+        }
+        append_str(out, ": ")
+    }
+    append_str(out, "got ")
+    put_count(out, len(got) as i64, "byte", "bytes")
+    append_str(out, ", want ")
+    put_count(out, len(want) as i64, "byte", "bytes")
+    push(out, '\n')
+    var start = 0
+    if d > 36 {
+        start = d - 30
+    }
+    let got_col = put_side(out, "got:  ", got, start, d)
+    let want_col = put_side(out, "want: ", want, start, d)
+    var lead = detail_indent() + 6 + 1 + min_i32(got_col, want_col)
+    if start > 0 {
+        lead = lead + 3
+    }
+    put_indent(out, lead)
+    append_str(out, "^\n")
+    if multi {
+        put_indent(out, detail_indent())
+        append_str(out, "line diff (- want, + got):\n")
+        let changed = put_line_diff(out, detail_indent(), want, got, 40)
+    }
+}
+
+fn bytes_differ(t: &mut Check, got: &[u8], want: &[u8], what: &str) -> bool {
+    if open(t, what) {
+        describe_bytes(&mut t.log, got, want)
+        close(t)
+    }
+    return false
+}
+
+/// Assert that two byte strings are equal. A failure gives both lengths, the offset of the first difference (with line and column for multi-line text), a window of up to 72 bytes of each side around it, escaped as by `escape`, with a caret under the first differing column, and for multi-line text a line diff (`diff_lines`, cut to 40 lines).
+pub fn eq_bytes(t: &mut Check, got: &[u8], want: &[u8], what: &str) -> bool {
+    t.checks = t.checks + 1
+    if std::bytes_eq(got, want) {
+        return true
+    }
+    return bytes_differ(t, got, want, what)
+}
+
+/// `eq_bytes` with the expected value as text: the usual way to check output a test built in a buffer.
+pub fn eq_str(t: &mut Check, got: &[u8], want: &str, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if std::bytes_eq_str(got, want) {
+        return true
+    }
+    let w = std::bytes_from_str(want)
+    return bytes_differ(t, got, &w, what)
+}
+
+/// `eq_bytes` for two `str` values.
+pub fn eq_text(t: &mut Check, got: &str, want: &str, what: &str) -> bool {
+    t.checks = t.checks + 1
+    let g = std::bytes_from_str(got)
+    if std::bytes_eq_str(&g, want) {
+        return true
+    }
+    let w = std::bytes_from_str(want)
+    return bytes_differ(t, &g, &w, what)
+}
+
+/// Assert that two byte strings differ. A failure shows the common value.
+pub fn ne_bytes(t: &mut Check, got: &[u8], unwanted: &[u8], what: &str) -> bool {
+    t.checks = t.checks + 1
+    if !std::bytes_eq(got, unwanted) {
+        return true
+    }
+    if open(t, what) {
+        say(t, "expected bytes other than\n")
+        detail_quoted(t, "got:  ", got, 72)
+        close(t)
+    }
+    return false
+}
+
+/// Assert that a byte string is empty. A failure shows its length and start.
+pub fn is_empty(t: &mut Check, got: &[u8], what: &str) -> bool {
+    t.checks = t.checks + 1
+    if len(got) == 0 {
+        return true
+    }
+    if open(t, what) {
+        say(t, "expected no bytes, got ")
+        put_count(&mut t.log, len(got) as i64, "byte", "bytes")
+        say(t, "\n")
+        detail_quoted(t, "got:  ", got, 72)
+        close(t)
+    }
+    return false
+}
+
+fn part_missing(t: &mut Check, text: &[u8], part: &[u8], what: &str, summary: &str, from_end: bool) -> bool {
+    if open(t, what) {
+        say(t, summary)
+        say(t, "\n")
+        detail_quoted(t, "want: ", part, 72)
+        let n = len(text)
+        if from_end && n > 72 {
+            detail(t, "in:   ...")
+            put_quoted(&mut t.log, text[n - 72:], 72)
+            say(t, " (")
+            append_i64_decimal(&mut t.log, n as i64)
+            say(t, " bytes)\n")
+        } else {
+            detail_quoted(t, "in:   ", text, 72)
+        }
+        close(t)
+    }
+    return false
+}
+
+fn starts_with_bytes(text: &[u8], prefix: &[u8]) -> bool {
+    let n = len(prefix)
+    if len(text) < n {
+        return false
+    }
+    return std::bytes_eq(text[0:n], prefix)
+}
+
+fn ends_with_bytes(text: &[u8], suffix: &[u8]) -> bool {
+    let n = len(suffix)
+    let total = len(text)
+    if total < n {
+        return false
+    }
+    return std::bytes_eq(text[total - n:], suffix)
+}
+
+/// Assert that `text` contains `part` somewhere (an empty `part` always is). Time O(len(text) * len(part)). A failure shows the part and the start of the text.
+pub fn contains(t: &mut Check, text: &[u8], part: &[u8], what: &str) -> bool {
+    t.checks = t.checks + 1
+    if std::bytes_find(text, part, 0) >= 0 {
+        return true
+    }
+    return part_missing(t, text, part, what, "bytes do not contain the wanted part", false)
+}
+
+/// `contains` with the part as text.
+pub fn contains_str(t: &mut Check, text: &[u8], part: &str, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if std::bytes_find_str(text, part, 0) >= 0 {
+        return true
+    }
+    let p = std::bytes_from_str(part)
+    return part_missing(t, text, &p, what, "bytes do not contain the wanted part", false)
+}
+
+/// Assert that `text` does not contain `part`. A failure gives the offset where it was found.
+pub fn lacks_str(t: &mut Check, text: &[u8], part: &str, what: &str) -> bool {
+    t.checks = t.checks + 1
+    let at = std::bytes_find_str(text, part, 0)
+    if at < 0 {
+        return true
+    }
+    if open(t, what) {
+        say(t, "bytes contain the unwanted part at offset ")
+        append_i64_decimal(&mut t.log, at as i64)
+        say(t, "\n")
+        let p = std::bytes_from_str(part)
+        detail_quoted(t, "part: ", &p, 72)
+        detail_quoted(t, "in:   ", text, 72)
+        close(t)
+    }
+    return false
+}
+
+/// Assert that `text` begins with `prefix`.
+pub fn starts_with(t: &mut Check, text: &[u8], prefix: &[u8], what: &str) -> bool {
+    t.checks = t.checks + 1
+    if starts_with_bytes(text, prefix) {
+        return true
+    }
+    return part_missing(t, text, prefix, what, "bytes do not start with the wanted prefix", false)
+}
+
+/// `starts_with` with the prefix as text.
+pub fn starts_with_str(t: &mut Check, text: &[u8], prefix: &str, what: &str) -> bool {
+    t.checks = t.checks + 1
+    if std::bytes_starts_with_str(text, prefix) {
+        return true
+    }
+    let p = std::bytes_from_str(prefix)
+    return part_missing(t, text, &p, what, "bytes do not start with the wanted prefix", false)
+}
+
+/// Assert that `text` ends with `suffix`. A failure shows the end of the text.
+pub fn ends_with(t: &mut Check, text: &[u8], suffix: &[u8], what: &str) -> bool {
+    t.checks = t.checks + 1
+    if ends_with_bytes(text, suffix) {
+        return true
+    }
+    return part_missing(t, text, suffix, what, "bytes do not end with the wanted suffix", true)
+}
+
+/// `ends_with` with the suffix as text.
+pub fn ends_with_str(t: &mut Check, text: &[u8], suffix: &str, what: &str) -> bool {
+    t.checks = t.checks + 1
+    let s = std::bytes_from_str(suffix)
+    if ends_with_bytes(text, &s) {
+        return true
+    }
+    return part_missing(t, text, &s, what, "bytes do not end with the wanted suffix", true)
+}
+
+// ---------------------------------------------------------------------------
+// Sequences
+// ---------------------------------------------------------------------------
+
+// One side of an integer-sequence comparison: the elements around `at`,
+// the differing one between `>` and `<` (`>end<` past the last element).
+fn put_int_side(out: &mut bytes, label: &str, v: &[i64], at: i32) {
+    let n = len(v)
+    let from = max_i32(0, at - 3)
+    let to = min_i32(n, at + 4)
+    put_indent(out, detail_indent())
+    append_str(out, label)
+    push(out, '[')
+    append_i64_decimal(out, from as i64)
+    append_str(out, "..")
+    append_i64_decimal(out, max_i32(from, to) as i64)
+    append_str(out, "]:")
+    for i in from..to {
+        push(out, ' ')
+        if i == at {
+            push(out, '>')
+        }
+        append_i64_decimal(out, v[i])
+        if i == at {
+            push(out, '<')
+        }
+    }
+    if at >= n {
+        append_str(out, " >end<")
+    }
+    push(out, '\n')
+}
+
+fn ints_differ(t: &mut Check, got: &[i64], want: &[i64], at: i32, what: &str, ty: &str) -> bool {
+    if open(t, what) {
+        say(t, ty)
+        say(t, " sequences differ at index ")
+        append_i64_decimal(&mut t.log, at as i64)
+        say(t, ": got ")
+        put_count(&mut t.log, len(got) as i64, "element", "elements")
+        say(t, ", want ")
+        put_count(&mut t.log, len(want) as i64, "element", "elements")
+        say(t, "\n")
+        put_int_side(&mut t.log, "got  ", got, at)
+        put_int_side(&mut t.log, "want ", want, at)
+        close(t)
+    }
+    return false
+}
+
+/// Assert that two sequences of `i64` are equal. A failure gives both lengths, the first index that differs, and up to three neighbours on each side with the differing element marked `>x<`.
+pub fn eq_i64s(t: &mut Check, got: &[i64], want: &[i64], what: &str) -> bool {
+    t.checks = t.checks + 1
+    let n = min_i32(len(got), len(want))
+    var at = 0
+    while at < n && got[at] == want[at] {
+        at = at + 1
+    }
+    if at == len(got) && at == len(want) {
+        return true
+    }
+    return ints_differ(t, got, want, at, what, "i64")
+}
+
+/// Assert that two sequences of `i32` are equal; see `eq_i64s`.
+pub fn eq_i32s(t: &mut Check, got: &[i32], want: &[i32], what: &str) -> bool {
+    t.checks = t.checks + 1
+    let n = min_i32(len(got), len(want))
+    var at = 0
+    while at < n && got[at] == want[at] {
+        at = at + 1
+    }
+    if at == len(got) && at == len(want) {
+        return true
+    }
+    var g: [i64] = seq_new()
+    for x in got {
+        push(g, x as i64)
+    }
+    var w: [i64] = seq_new()
+    for x in want {
+        push(w, x as i64)
+    }
+    return ints_differ(t, &g, &w, at, what, "i32")
+}
+
+fn put_element(out: &mut bytes, label: &str, at: i32, v: &[bytes]) {
+    put_indent(out, detail_indent())
+    append_str(out, label)
+    push(out, '[')
+    append_i64_decimal(out, at as i64)
+    append_str(out, "]: ")
+    if at < len(v) {
+        put_quoted(out, &v[at], 72)
+    } else {
+        append_str(out, "(no element)")
+    }
+    push(out, '\n')
+}
+
+fn strings_differ(t: &mut Check, got: &[bytes], want: &[bytes], at: i32, what: &str) -> bool {
+    if open(t, what) {
+        say(t, "sequences of byte strings differ at index ")
+        append_i64_decimal(&mut t.log, at as i64)
+        say(t, ": got ")
+        put_count(&mut t.log, len(got) as i64, "element", "elements")
+        say(t, ", want ")
+        put_count(&mut t.log, len(want) as i64, "element", "elements")
+        say(t, "\n")
+        if at > 0 {
+            put_element(&mut t.log, "both ", at - 1, got)
+        }
+        put_element(&mut t.log, "got  ", at, got)
+        put_element(&mut t.log, "want ", at, want)
+        if at < len(got) && at < len(want) {
+            detail(t, "the elements first differ at offset ")
+            append_i64_decimal(&mut t.log, first_diff(&got[at], &want[at]) as i64)
+            say(t, "\n")
+        }
+        close(t)
+    }
+    return false
+}
+
+/// Assert that two sequences of byte strings are equal. A failure gives both lengths, the first index that differs, that element of each side (quoted and escaped, cut to 72 bytes), the equal element before it, and the offset at which the two elements part.
+pub fn eq_bytes_seq(t: &mut Check, got: &[bytes], want: &[bytes], what: &str) -> bool {
+    t.checks = t.checks + 1
+    let n = min_i32(len(got), len(want))
+    var at = 0
+    while at < n && std::bytes_eq(&got[at], &want[at]) {
+        at = at + 1
+    }
+    if at == len(got) && at == len(want) {
+        return true
+    }
+    return strings_differ(t, got, want, at, what)
+}
+
+/// `eq_bytes_seq` with the expected elements as a sequence of `str`.
+pub fn eq_str_seq(t: &mut Check, got: &[bytes], want: &[str], what: &str) -> bool {
+    t.checks = t.checks + 1
+    let n = min_i32(len(got), len(want))
+    var at = 0
+    while at < n && std::bytes_eq_str(&got[at], &want[at]) {
+        at = at + 1
+    }
+    if at == len(got) && at == len(want) {
+        return true
+    }
+    var w: [bytes] = seq_new()
+    for s in &want {
+        push(w, std::bytes_from_str(s))
+    }
+    return strings_differ(t, got, &w, at, what)
+}
+
+// ---------------------------------------------------------------------------
+// Option and Result
+// ---------------------------------------------------------------------------
+
+fn absent(t: &mut Check, what: &str, summary: &str) -> bool {
+    if open(t, what) {
+        say(t, summary)
+        say(t, "\n")
+        close(t)
+    }
+    return false
+}
+
+/// Assert that an `Option` of any type is `Some`. The value is consumed.
+pub fn is_some<T>(t: &mut Check, got: Option<T>, what: &str) -> bool {
+    t.checks = t.checks + 1
+    match got {
+        Some(v) => {
+            return true
+        }
+        None => {
+            return absent(t, what, "expected Some, got None")
+        }
+    }
+}
+
+/// Assert that an `Option` of any type is `None`. The value is consumed; `none_i64` and `none_i32` also show an unexpected value.
+pub fn is_none<T>(t: &mut Check, got: Option<T>, what: &str) -> bool {
+    t.checks = t.checks + 1
+    match got {
+        Some(v) => {
+            return absent(t, what, "expected None, got Some")
+        }
+        None => {
+            return true
+        }
+    }
+}
+
+/// Assert that `got` is `Some(want)` for `Option<i64>`.
+pub fn some_i64(t: &mut Check, got: Option<i64>, want: i64, what: &str) -> bool {
+    match got {
+        Some(v) => {
+            return eq_i64(t, v, want, what)
+        }
+        None => {
+            t.checks = t.checks + 1
+            if open(t, what) {
+                say(t, "expected Some(")
+                append_i64_decimal(&mut t.log, want)
+                say(t, "), got None\n")
+                close(t)
+            }
+            return false
+        }
+    }
+}
+
+/// Assert that `got` is `Some(want)` for `Option<i32>`.
+pub fn some_i32(t: &mut Check, got: Option<i32>, want: i32, what: &str) -> bool {
+    match got {
+        Some(v) => {
+            return eq_i32(t, v, want, what)
+        }
+        None => {
+            t.checks = t.checks + 1
+            if open(t, what) {
+                say(t, "expected Some(")
+                append_i64_decimal(&mut t.log, want as i64)
+                say(t, "), got None\n")
+                close(t)
+            }
+            return false
+        }
+    }
+}
+
+/// Assert that `got` is `Some(want)` for `Option<bool>`.
+pub fn some_bool(t: &mut Check, got: Option<bool>, want: bool, what: &str) -> bool {
+    match got {
+        Some(v) => {
+            return eq_bool(t, v, want, what)
+        }
+        None => {
+            t.checks = t.checks + 1
+            if open(t, what) {
+                say(t, "expected Some(")
+                put_bool(&mut t.log, want)
+                say(t, "), got None\n")
+                close(t)
+            }
+            return false
+        }
+    }
+}
+
+/// Assert that `got` is `Some(want)` for `Option<f64>`, compared as by `eq_f64` (no tolerance; a NaN matches a NaN).
+pub fn some_f64(t: &mut Check, got: Option<f64>, want: f64, what: &str) -> bool {
+    match got {
+        Some(v) => {
+            return eq_f64(t, v, want, what)
+        }
+        None => {
+            t.checks = t.checks + 1
+            if open(t, what) {
+                say(t, "expected Some(")
+                std::append_f64(&mut t.log, want)
+                say(t, "), got None\n")
+                close(t)
+            }
+            return false
+        }
+    }
+}
+
+/// Assert that `got` is `Some` of bytes equal to the text `want`, compared as by `eq_str`.
+pub fn some_str(t: &mut Check, got: Option<bytes>, want: &str, what: &str) -> bool {
+    match got {
+        Some(v) => {
+            return eq_str(t, &v, want, what)
+        }
+        None => {
+            t.checks = t.checks + 1
+            if open(t, what) {
+                say(t, "expected Some(")
+                let w = std::bytes_from_str(want)
+                put_quoted(&mut t.log, &w, 72)
+                say(t, "), got None\n")
+                close(t)
+            }
+            return false
+        }
+    }
+}
+
+/// Assert that an `Option<i64>` is `None`; a failure shows the value it held.
+pub fn none_i64(t: &mut Check, got: Option<i64>, what: &str) -> bool {
+    t.checks = t.checks + 1
+    match got {
+        Some(v) => {
+            if open(t, what) {
+                say(t, "expected None, got Some(")
+                append_i64_decimal(&mut t.log, v)
+                say(t, ")\n")
+                close(t)
+            }
+            return false
+        }
+        None => {
+            return true
+        }
+    }
+}
+
+/// Assert that an `Option<i32>` is `None`; a failure shows the value it held.
+pub fn none_i32(t: &mut Check, got: Option<i32>, what: &str) -> bool {
+    t.checks = t.checks + 1
+    match got {
+        Some(v) => {
+            if open(t, what) {
+                say(t, "expected None, got Some(")
+                append_i64_decimal(&mut t.log, v as i64)
+                say(t, ")\n")
+                close(t)
+            }
+            return false
+        }
+        None => {
+            return true
+        }
+    }
+}
+
+/// Assert that a `Result` of any types is `Ok`. The value is consumed.
+pub fn is_ok<T, E>(t: &mut Check, got: Result<T, E>, what: &str) -> bool {
+    t.checks = t.checks + 1
+    match got {
+        Ok(v) => {
+            return true
+        }
+        Err(e) => {
+            return absent(t, what, "expected Ok, got Err")
+        }
+    }
+}
+
+/// Assert that a `Result` of any types is `Err`. The value is consumed. To check which error, match it in the test and compare a code with `eq_i32`.
+pub fn is_err<T, E>(t: &mut Check, got: Result<T, E>, what: &str) -> bool {
+    t.checks = t.checks + 1
+    match got {
+        Ok(v) => {
+            return absent(t, what, "expected Err, got Ok")
+        }
+        Err(e) => {
+            return true
+        }
+    }
+}
+
+/// Assert that `got` is `Ok(want)` for a `Result<i64, E>` with any error type.
+pub fn ok_i64<E>(t: &mut Check, got: Result<i64, E>, want: i64, what: &str) -> bool {
+    match got {
+        Ok(v) => {
+            return eq_i64(t, v, want, what)
+        }
+        Err(e) => {
+            t.checks = t.checks + 1
+            if open(t, what) {
+                say(t, "expected Ok(")
+                append_i64_decimal(&mut t.log, want)
+                say(t, "), got Err\n")
+                close(t)
+            }
+            return false
+        }
+    }
+}
+
+/// Assert that `got` is `Ok(want)` for a `Result<i32, E>` with any error type.
+pub fn ok_i32<E>(t: &mut Check, got: Result<i32, E>, want: i32, what: &str) -> bool {
+    match got {
+        Ok(v) => {
+            return eq_i32(t, v, want, what)
+        }
+        Err(e) => {
+            t.checks = t.checks + 1
+            if open(t, what) {
+                say(t, "expected Ok(")
+                append_i64_decimal(&mut t.log, want as i64)
+                say(t, "), got Err\n")
+                close(t)
+            }
+            return false
+        }
+    }
+}
+
+/// Assert that `got` is `Ok(want)` for a `Result<bool, E>` with any error type.
+pub fn ok_bool<E>(t: &mut Check, got: Result<bool, E>, want: bool, what: &str) -> bool {
+    match got {
+        Ok(v) => {
+            return eq_bool(t, v, want, what)
+        }
+        Err(e) => {
+            t.checks = t.checks + 1
+            if open(t, what) {
+                say(t, "expected Ok(")
+                put_bool(&mut t.log, want)
+                say(t, "), got Err\n")
+                close(t)
+            }
+            return false
+        }
+    }
+}
+
+/// Assert that `got` is `Ok` of bytes equal to the text `want`, for a `Result<bytes, E>` with any error type.
+pub fn ok_str<E>(t: &mut Check, got: Result<bytes, E>, want: &str, what: &str) -> bool {
+    match got {
+        Ok(v) => {
+            return eq_str(t, &v, want, what)
+        }
+        Err(e) => {
+            t.checks = t.checks + 1
+            if open(t, what) {
+                say(t, "expected Ok(")
+                let w = std::bytes_from_str(want)
+                put_quoted(&mut t.log, &w, 72)
+                say(t, "), got Err\n")
+                close(t)
+            }
+            return false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Golden files
+// ---------------------------------------------------------------------------
+
+fn fs_code(e: fs::FsError) -> i32 {
+    match e {
+        InteriorNul => {
+            return 22
+        }
+        Os(code) => {
+            return code
+        }
+    }
+}
+
+// Replace the file at `path` with `data`: write a sibling temporary file,
+// then rename it over the target. Returns 0, or the errno of the step that
+// failed (5, EIO, for a short write).
+fn replace_file(path: &str, data: &[u8]) -> i32 {
+    let target = std::bytes_from_str(path)
+    var tmp = std::bytes_from_str(path)
+    append_str(&mut tmp, ".assay-tmp")
+    match fs::create_or_truncate_bytes(&tmp) {
+        Ok(f) => {
+            let fd = fs::into_fd(f)
+            let written = fs::write_all(fd, data)
+            let closed = fs::close_fd(fd)
+            if !written || closed != 0 {
+                let r = fs::remove_bytes(&tmp)
+                return 5
+            }
+        }
+        Err(e) => {
+            return fs_code(e)
+        }
+    }
+    match fs::rename_bytes(&tmp, &target) {
+        Ok(n) => {
+            return 0
+        }
+        Err(e) => {
+            let r = fs::remove_bytes(&tmp)
+            return fs_code(e)
+        }
+    }
+}
+
+fn golden_write(t: &mut Check, path: &str, actual: &[u8], what: &str) -> bool {
+    let code = replace_file(path, actual)
+    if code == 0 {
+        t.golden_written = t.golden_written + 1
+        return true
+    }
+    if open(t, what) {
+        say(t, "cannot write golden file ")
+        say(t, path)
+        say(t, " (errno ")
+        append_i64_decimal(&mut t.log, code as i64)
+        say(t, ")\n")
+        close(t)
+    }
+    return false
+}
+
+/// Assert that `actual` equals the contents of the golden file at `path`, or, when `update` is true, make the file hold `actual`. Not updating: a difference fails with the same description as `eq_bytes` (the file is `want`), and a file that is missing or unreadable fails too, naming the errno; nothing is ever created silently. Updating: a file that already matches is left alone, otherwise `actual` is written to `PATH.assay-tmp` and renamed over `path` (the directory must exist), and the assertion fails only if that write fails. `path` is used as given, so it is relative to the directory the test runs in.
+pub fn golden_with(t: &mut Check, path: &str, actual: &[u8], update: bool, what: &str) -> bool {
+    t.checks = t.checks + 1
+    match fs::read_all(path) {
+        Ok(want) => {
+            if std::bytes_eq(actual, &want) {
+                return true
+            }
+            if update {
+                return golden_write(t, path, actual, what)
+            }
+            if open(t, what) {
+                say(t, "golden file ")
+                say(t, path)
+                say(t, " differs: ")
+                describe_bytes(&mut t.log, actual, &want)
+                detail(t, "(run with ASSAY_UPDATE=1 to accept the new output)\n")
+                close(t)
+            }
+            return false
+        }
+        Err(e) => {
+            if update {
+                return golden_write(t, path, actual, what)
+            }
+            let code = fs_code(e)
+            if open(t, what) {
+                say(t, "golden file ")
+                say(t, path)
+                say(t, " cannot be read (errno ")
+                append_i64_decimal(&mut t.log, code as i64)
+                say(t, "); run with ASSAY_UPDATE=1 to create it\n")
+                close(t)
+            }
+            return false
+        }
+    }
+}
+
+/// `golden_with`, updating when the environment variable `ASSAY_UPDATE` is switched on (set, not empty, not `0`): `ASSAY_UPDATE=1 cave test ...` rewrites every golden file the tests compare against. The variable is read as `env_flag` does, from `/proc/self/environ`, so update mode exists on Linux only; elsewhere `golden` always compares.
+pub fn golden(t: &mut Check, path: &str, actual: &[u8], what: &str) -> bool {
+    return golden_with(t, path, actual, env_flag("ASSAY_UPDATE"), what)
+}
+
+// ---------------------------------------------------------------------------
+// Work in a child process
+// ---------------------------------------------------------------------------
+
+// The child reports through a file: `proc::wait_any` returns only the pid
+// of a finished child, not how it ended. The file is written by
+// `child_exit`, so its absence means the child stopped before that.
+fn child_marker(t: &mut Check) {
+    var path: bytes = seq_new()
+    var dir: bytes = seq_new()
+    if env_get("TMPDIR", &mut dir) && len(dir) > 0 && is_utf8(dir) {
+        append_bytes(&mut path, &dir)
+    } else {
+        append_str(&mut path, "/tmp")
+    }
+    append_str(&mut path, "/assay-child-")
+    append_i64_decimal(&mut path, proc::self_pid() as i64)
+    push(path, '-')
+    append_i64_decimal(&mut path, t.forks as i64)
+    t.child_path = path
+}
+
+/// Fork the test process to run some work in a child, for asserting that the work stops the program (a trap such as an out-of-range index or a failed conversion) or that it does not. Returns `true` in the child and `false` in the parent:
+///
+///     if assay::fork_child(&mut t) {
+///         risky()                      // only the child runs this
+///         assay::child_exit(&t)        // the child ends here
+///     }
+///     assay::child_stops(&mut t, "risky traps")
+///
+/// The parent must follow with `child_stops` or `child_completes`, which wait for the child. If the fork fails, or a child is already pending, it returns `false` and that assertion reports it. The child reports through a file `assay-child-PID-N` in `$TMPDIR` or `/tmp`, removed by the parent; the child is sent SIGTERM if the parent dies first. Linux only, like `proc::fork`. Only "reached `child_exit`" or "did not" can be observed: Cave's `proc::wait_any` does not give an exit status.
+pub fn fork_child(t: &mut Check) -> bool {
+    if t.child != 0 {
+        t.child = -2
+        t.child_errno = 0
+        return false
+    }
+    t.forks = t.forks + 1
+    child_marker(t)
+    let stale = fs::remove_bytes(&t.child_path)
+    let pid = proc::fork()
+    if pid < 0 {
+        t.child = -2
+        t.child_errno = -pid
+        return false
+    }
+    if pid == 0 {
+        let armed = proc::set_pdeathsig_term()
+        t.child = -1
+        return true
+    }
+    t.child = pid
+    return false
+}
+
+/// End a child started by `fork_child`: record that it got here and whether its own assertions held (their report travels to the parent), then exit the process at once. It does not return in the child. In a process that is not such a child it does nothing.
+pub fn child_exit(t: &Check) {
+    if t.child != -1 {
+        return
+    }
+    var out: bytes = seq_new()
+    if t.failed == 0 {
+        append_str(&mut out, "P\n")
+    } else {
+        append_str(&mut out, "F\n")
+        report_to(t, &mut out)
+    }
+    var code = 0
+    match fs::create_or_truncate_bytes(&t.child_path) {
+        Ok(f) => {
+            let fd = fs::into_fd(f)
+            if !fs::write_all(fd, &out) {
+                code = 1
+            }
+            let closed = fs::close_fd(fd)
+        }
+        Err(e) => {
+            code = 1
+        }
+    }
+    let gone = proc::exit_now(code)
+}
+
+// Wait for the pending child and classify it: 0 it reached `child_exit`
+// with every assertion holding, 1 it reached `child_exit` with failures
+// (their report is appended to `detail_text`), 2 it stopped earlier, 3 there
+// was no child to wait for.
+fn child_outcome(t: &mut Check, detail_text: &mut bytes) -> i32 {
+    let pid = t.child
+    if pid <= 0 {
+        if pid == -1 {
+            // The child ran past its block: end it here, as `child_exit`.
+            child_exit(t)
+        }
+        t.child = 0
+        return 3
+    }
+    t.child = 0
+    var reaped = proc::wait_any()
+    while reaped > 0 && reaped != pid {
+        reaped = proc::wait_any()
+    }
+    var status = 2
+    match fs::read_all_bytes(&t.child_path) {
+        Ok(data) => {
+            if len(data) >= 2 && data[0] == 'P' {
+                status = 0
+            } else if len(data) >= 2 && data[0] == 'F' {
+                status = 1
+                append_byte_slice(detail_text, data[2:])
+            }
+        }
+        Err(e) => {
+        }
+    }
+    let gone = fs::remove_bytes(&t.child_path)
+    return status
+}
+
+fn no_child(t: &mut Check, what: &str) -> bool {
+    let code = t.child_errno as i64
+    if open(t, what) {
+        if code != 0 {
+            say(t, "no child process: fork failed (errno ")
+            append_i64_decimal(&mut t.log, code)
+            say(t, ")\n")
+        } else {
+            say(t, "no child process: call fork_child first, once per assertion\n")
+        }
+        close(t)
+    }
+    return false
+}
+
+/// Wait for the child started by `fork_child` and assert that it stopped before reaching `child_exit`: it trapped, exited or was killed. Use it for "this misuse must trap". The child's trap message goes to the test's standard error.
+pub fn child_stops(t: &mut Check, what: &str) -> bool {
+    t.checks = t.checks + 1
+    var report: bytes = seq_new()
+    let status = child_outcome(t, &mut report)
+    if status == 2 {
+        return true
+    }
+    if status == 3 {
+        return no_child(t, what)
+    }
+    if open(t, what) {
+        say(t, "the child ran to completion; expected it to stop\n")
+        close(t)
+    }
+    return false
+}
+
+/// Wait for the child started by `fork_child` and assert that it reached `child_exit` with all of its own assertions holding. Use it for "this input must not trap". When the child stopped early the failure says so; when its assertions failed, their report is included.
+pub fn child_completes(t: &mut Check, what: &str) -> bool {
+    t.checks = t.checks + 1
+    var report: bytes = seq_new()
+    let status = child_outcome(t, &mut report)
+    if status == 0 {
+        return true
+    }
+    if status == 3 {
+        return no_child(t, what)
+    }
+    if open(t, what) {
+        if status == 2 {
+            say(t, "the child stopped before completing (a trap, an exit or a signal)\n")
+        } else {
+            say(t, "the child completed, but its assertions failed:\n")
+            put_indented(&mut t.log, &report, detail_indent())
+        }
+        close(t)
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Random numbers
+// ---------------------------------------------------------------------------
+
+/// A small deterministic random number generator: SplitMix64 (Steele, Lea and Flood, "Fast splittable pseudorandom number generators", 2014; the constants are those of Vigna's public-domain `splitmix64.c`). The whole state is one `i64`, every seed is valid, and the period is 2^64. Copyable: copying it forks the stream. Not for secrets.
+pub struct Rng {
+    state: i64,
+}
+
+/// A generator seeded with `seed`. The same seed always gives the same stream.
+pub fn rng(seed: i64) -> Rng {
+    return Rng { state: seed }
+}
+
+/// The next 64 random bits, as an `i64` (so half of the results are negative).
+pub fn rng_next(r: &mut Rng) -> i64 {
+    r.state = r.state + (-7046029254386353131)
+    var z = r.state
+    z = (z ^ ((z >> 30) & 17179869183)) * (-4658895280553007687)
+    z = (z ^ ((z >> 27) & 137438953471)) * (-7723592293110705685)
+    return z ^ ((z >> 31) & 8589934591)
+}
+
+// A uniform value in `0..=m`, reading `m` as unsigned: mask to the width of
+// `m` and retry while above it (under two tries on average).
+fn uniform_u(r: &mut Rng, m: i64) -> i64 {
+    if m == 0 {
+        return 0
+    }
+    var mask: i64 = -1
+    if m > 0 {
+        mask = m
+        mask = mask | (mask >> 1)
+        mask = mask | (mask >> 2)
+        mask = mask | (mask >> 4)
+        mask = mask | (mask >> 8)
+        mask = mask | (mask >> 16)
+        mask = mask | (mask >> 32)
+    }
+    var x = rng_next(r) & mask
+    while ult(m, x) {
+        x = rng_next(r) & mask
+    }
+    return x
+}
+
+/// A uniform number in `0..n` (without modulo bias). `n` below 1 gives 0.
+pub fn rng_below(r: &mut Rng, n: i64) -> i64 {
+    if n <= 1 {
+        return 0
+    }
+    return uniform_u(r, n - 1)
+}
+
+/// A uniform number in `low..=high`, any two `i64` bounds (the full range included); reversed bounds are swapped.
+pub fn rng_range(r: &mut Rng, low: i64, high: i64) -> i64 {
+    if low > high {
+        return high + uniform_u(r, low - high)
+    }
+    return low + uniform_u(r, high - low)
+}
+
+/// A uniform `f64` in `[0, 1)`: 53 random bits times 2^-53.
+pub fn rng_f64(r: &mut Rng) -> f64 {
+    let bits = (rng_next(r) >> 11) & 9007199254740991
+    return (bits as f64) * 1.1102230246251565e-16
+}
+
+// ---------------------------------------------------------------------------
+// Property tests
+// ---------------------------------------------------------------------------
+
+/// The state of one property test: the generator, the case counter, the recorded choices of the current case, and the shrinker. Make one with `prop_begin`, loop on `prop_next`, generate each case's inputs with the `gen_` functions, report each case with `prop_result` or `prop_check`, and finish with `prop_end`. Fields worth reading: `seed`, `case` (index of the current case), `size`, `failed_case` (1-based number of the case that failed, 0 if none), `replays` (loop runs spent shrinking). The other fields belong to Assay.
+pub struct Prop {
+    name: bytes,
+    seed: i64,
+    seed_pinned: bool,
+    rng: Rng,
+    cases: i32,
+    case: i32,
+    max_size: i32,
+    size: i32,
+    phase: i32,
+    result_set: bool,
+    case_failed: bool,
+    draws: [i64],
+    replay: [i64],
+    pos: i32,
+    best: [i64],
+    failed_case: i32,
+    first_draws: i32,
+    replays: i32,
+    shrink_limit: i32,
+    exhausted: bool,
+    flaky: bool,
+    pass: i32,
+    at: i32,
+    chunk: i32,
+    stage: i32,
+    lo: i64,
+    hi: i64,
+    mid: i64,
+    improved: bool,
+    log: bytes,
+    depth: i32,
+    detail: bytes,
+}
+
+// Phases of a `Prop`.
+fn phase_new() -> i32 { return 0 }
+fn phase_generating() -> i32 { return 1 }
+fn phase_shrinking() -> i32 { return 2 }
+fn phase_showing() -> i32 { return 3 }
+fn phase_done() -> i32 { return 4 }
+
+/// The seed property tests use when `ASSAY_SEED` is not set and `prop_seed` is not called.
+pub fn default_seed() -> i64 {
+    return 20141106
+}
+
+/// Start a property test called `name` that tries `cases` generated cases (below 1 is taken as 1). The seed is `default_seed()`, or the decimal `i64` in the environment variable `ASSAY_SEED` when that is set and well formed (read as `env_get` does: Linux only). The name is mixed into the stream, so two properties with one seed see different cases. The defaults are a largest size of 64 and at most 2000 loop runs for shrinking.
+pub fn prop_begin(name: &str, cases: i32) -> Prop {
+    var seed = default_seed()
+    var text: bytes = seq_new()
+    if env_get("ASSAY_SEED", &mut text) {
+        match std::parse_i64_decimal(&text) {
+            Some(v) => {
+                seed = v
+            }
+            None => {
+            }
+        }
+    }
+    return Prop {
+        name: std::bytes_from_str(name),
+        seed: seed,
+        seed_pinned: false,
+        rng: rng(seed),
+        cases: max_i32(cases, 1),
+        case: 0,
+        max_size: 64,
+        size: 0,
+        phase: phase_new(),
+        result_set: false,
+        case_failed: false,
+        draws: seq_new(),
+        replay: seq_new(),
+        pos: 0,
+        best: seq_new(),
+        failed_case: 0,
+        first_draws: 0,
+        replays: 0,
+        shrink_limit: 2000,
+        exhausted: false,
+        flaky: false,
+        pass: 0,
+        at: 0,
+        chunk: 0,
+        stage: 0,
+        lo: 0,
+        hi: 0,
+        mid: 0,
+        improved: false,
+        log: seq_new(),
+        depth: 0,
+        detail: seq_new(),
+    }
+}
+
+/// Pin the seed, ignoring `ASSAY_SEED`: for a test that depends on the exact cases. Call it before the first `prop_next`; later it has no effect.
+pub fn prop_seed(p: &mut Prop, seed: i64) {
+    if p.phase == phase_new() {
+        p.seed = seed
+        p.seed_pinned = true
+    }
+}
+
+/// Set the largest size (default 64; below 0 is taken as 0). The size grows linearly from 0 at the first case to this at the last, and scales the length of generated collections: about half the size on average, never above the generator's own `max_len`.
+pub fn prop_max_size(p: &mut Prop, size: i32) {
+    p.max_size = max_i32(size, 0)
+}
+
+/// Set how many times the loop body may be re-run to shrink a failing case (default 2000; 0 turns shrinking off). When the limit is reached the best case so far is reported, and the report says so.
+pub fn prop_shrink_limit(p: &mut Prop, replays: i32) {
+    p.shrink_limit = max_i32(replays, 0)
+}
+
+fn name_hash(name: &[u8]) -> i64 {
+    var h: i64 = -3750763034362895579
+    for c in name {
+        h = (h ^ (c as i64)) * 1099511628211
+    }
+    return h
+}
+
+// Whether `a` is simpler than `b`: shorter, or as long and smaller at the
+// first position where they differ (values read as unsigned).
+fn simpler(a: &[i64], b: &[i64]) -> bool {
+    if len(a) != len(b) {
+        return len(a) < len(b)
+    }
+    for i in 0..len(a) {
+        if a[i] != b[i] {
+            return ult(a[i], b[i])
+        }
+    }
+    return false
+}
+
+fn keep_best(p: &mut Prop) {
+    var b: [i64] = seq_new()
+    for i in 0..len(p.draws) {
+        push(b, p.draws[i])
+    }
+    p.best = b
+}
+
+// The candidate: the best stream without `count` values from `from`.
+fn candidate_without(p: &mut Prop, from: i32, count: i32) {
+    var c: [i64] = seq_new()
+    for i in 0..len(p.best) {
+        if i < from || i >= from + count {
+            push(c, p.best[i])
+        }
+    }
+    p.replay = c
+}
+
+// The candidate: the best stream with position `i` set to `v` and, when
+// `j` is not negative, position `j` set to `w`.
+fn candidate_with(p: &mut Prop, i: i32, v: i64, j: i32, w: i64) {
+    var c: [i64] = seq_new()
+    for q in 0..len(p.best) {
+        if q == i {
+            push(c, v)
+        } else if q == j {
+            push(c, w)
+        } else {
+            push(c, p.best[q])
+        }
+    }
+    p.replay = c
+}
+
+// Whether every value from index `from` on is zero.
+fn zero_from(v: &[i64], from: i32) -> bool {
+    for i in from..len(v) {
+        if v[i] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+fn next_chunk(k: i32) -> i32 {
+    if k > 8 {
+        return k / 2
+    }
+    if k > 4 {
+        return 4
+    }
+    return k - 1
+}
+
+fn shrink_round(p: &mut Prop) {
+    p.pass = 0
+    p.chunk = len(p.best)
+    p.at = 0
+    p.stage = 0
+    p.improved = false
+}
+
+// Prepare the next candidate stream in `p.replay`. The shrinker works in
+// rounds of four passes over the best failing stream so far:
+//   pass 0 deletes runs of values (the whole stream, then halves, quarters
+//          and so on down to 4, 3, 2 and 1 values), from the end backwards;
+//   pass 1 lowers each value in up to four stages: to zero; by binary
+//          search to the smallest value that still fails; to one, for an
+//          odd value; and by binary search among the values of the same
+//          parity (generators that spread outwards from an origin put the
+//          two directions on odd and even choices, so the plain search
+//          alone can stop on the wrong side);
+//   passes 2 and 3 run the first two stages while adding what was taken to
+//          the value one or two places later, which lets a sum move into
+//          one element so that the emptied one can be deleted next round.
+// A round that improved nothing ends the search. Returns false when there
+// is nothing left to try or the replay limit is reached.
+fn advance(p: &mut Prop) -> bool {
+    while true {
+        if p.replays >= p.shrink_limit {
+            p.exhausted = true
+            return false
+        }
+        let n = len(p.best)
+        if p.pass == 0 {
+            if p.chunk <= 0 {
+                p.pass = 1
+                p.at = 0
+                p.stage = 0
+                continue
+            }
+            if p.chunk > n || p.at < 0 {
+                p.chunk = next_chunk(p.chunk)
+                p.at = n - p.chunk
+                continue
+            }
+            if p.at > n - p.chunk {
+                p.at = n - p.chunk
+            }
+            let from = p.at
+            let count = p.chunk
+            if zero_from(&p.best, from) {
+                // Reading past the end of a stream gives zeros, so deleting
+                // from a tail of zeros replays the same case.
+                p.at = from - 1
+                continue
+            }
+            candidate_without(p, from, count)
+            return true
+        }
+        if p.pass > 3 {
+            if !p.improved {
+                return false
+            }
+            shrink_round(p)
+            continue
+        }
+        let gap = p.pass - 1
+        let i = p.at
+        if i + gap >= n {
+            p.pass = p.pass + 1
+            p.at = 0
+            p.stage = 0
+            continue
+        }
+        let v = p.best[i]
+        var target: i64 = 0
+        if p.stage == 0 {
+            if v == 0 {
+                p.at = i + 1
+                continue
+            }
+        } else if p.stage == 1 {
+            if p.hi != v || !ult(p.lo, p.hi) || p.hi - p.lo == 1 {
+                if gap == 0 {
+                    p.stage = 2
+                } else {
+                    p.at = i + 1
+                    p.stage = 0
+                }
+                continue
+            }
+            target = p.lo + half(p.hi - p.lo)
+        } else if p.stage == 2 {
+            if v & 1 == 0 {
+                p.lo = 0
+                p.hi = v
+                p.stage = 3
+                continue
+            }
+            if v == 1 {
+                p.at = i + 1
+                p.stage = 0
+                continue
+            }
+            target = 1
+        } else {
+            if p.hi != v || !ult(p.lo, p.hi) || (p.hi ^ p.lo) & 1 != 0 || p.hi - p.lo == 2 {
+                p.at = i + 1
+                p.stage = 0
+                continue
+            }
+            target = p.lo + (half(half(p.hi - p.lo)) << 1)
+        }
+        p.mid = target
+        if gap == 0 {
+            candidate_with(p, i, target, -1, 0)
+            return true
+        }
+        let w = p.best[i + gap]
+        let sum = w + (v - target)
+        if ult(sum, w) {
+            // The neighbour cannot hold the amount: count it as a rejection.
+            if p.stage == 0 {
+                p.at = i + 1
+            } else {
+                p.lo = target
+            }
+            continue
+        }
+        candidate_with(p, i, target, i + gap, sum)
+        return true
+    }
+    return false
+}
+
+// Tell the shrinker whether its last candidate was accepted.
+fn feedback(p: &mut Prop, accepted: bool) {
+    if accepted {
+        p.improved = true
+    }
+    if p.pass == 0 {
+        if accepted || p.chunk > 4 {
+            p.at = p.at - p.chunk
+        } else {
+            p.at = p.at - 1
+        }
+        return
+    }
+    if p.stage == 0 || p.stage == 2 {
+        if accepted {
+            p.at = p.at + 1
+            p.stage = 0
+        } else {
+            p.lo = p.mid
+            p.hi = p.best[p.at]
+            p.stage = p.stage + 1
+        }
+        return
+    }
+    if accepted {
+        if p.at < len(p.best) {
+            p.hi = p.best[p.at]
+        }
+    } else {
+        p.lo = p.mid
+    }
+}
+
+fn start_run(p: &mut Prop) {
+    p.draws = seq_new()
+    p.pos = 0
+    p.result_set = false
+    p.case_failed = false
+    p.depth = 0
+}
+
+/// Move to the next run of the loop body and return whether there is one. While no case has failed, each run is a fresh case, `cases` of them. After a failure the runs replay recorded choices: candidates of the shrinker, each smaller than the best failing case so far, and at the end the minimal failing case once more, with the generated values logged for the report. The loop body must therefore be repeatable: build everything from the `gen_` calls, and report every run. A run that reports nothing counts as passed.
+pub fn prop_next(p: &mut Prop) -> bool {
+    if p.phase == phase_done() {
+        return false
+    }
+    if p.phase == phase_new() {
+        p.rng = rng(p.seed ^ name_hash(&p.name))
+        p.phase = phase_generating()
+        p.case = 0
+    } else if p.phase == phase_generating() {
+        if p.case_failed {
+            keep_best(p)
+            p.failed_case = p.case + 1
+            p.first_draws = len(p.best)
+            p.phase = phase_shrinking()
+            shrink_round(p)
+        } else {
+            p.case = p.case + 1
+        }
+    } else if p.phase == phase_shrinking() {
+        p.replays = p.replays + 1
+        let accepted = p.case_failed && simpler(&p.draws, &p.best)
+        if accepted {
+            keep_best(p)
+        }
+        feedback(p, accepted)
+    } else {
+        if !p.case_failed {
+            p.flaky = true
+        }
+        p.phase = phase_done()
+        return false
+    }
+    if p.phase == phase_generating() {
+        if p.case >= p.cases {
+            p.phase = phase_done()
+            return false
+        }
+        if p.cases > 1 {
+            p.size = (((p.case as i64) * (p.max_size as i64)) / ((p.cases - 1) as i64)) as i32
+        } else {
+            p.size = p.max_size
+        }
+        start_run(p)
+        return true
+    }
+    if !advance(p) {
+        p.phase = phase_showing()
+        candidate_without(p, 0, 0)
+        p.log = seq_new()
+        p.detail = seq_new()
+    }
+    start_run(p)
+    return true
+}
+
+/// Report the current run: `passed` false means the property does not hold for the generated values. Several calls in one run are combined; one `false` fails the run.
+pub fn prop_result(p: &mut Prop, passed: bool) {
+    p.result_set = true
+    if !passed {
+        p.case_failed = true
+    }
+}
+
+/// `prop_result` from a `Check` used inside the loop body: the run passes when `ok(t)`. The check's failure report for the minimal case becomes part of the property's report.
+pub fn prop_check(p: &mut Prop, t: &Check) {
+    prop_result(p, t.failed == 0)
+    if p.phase == phase_showing() && t.failed != 0 {
+        var d: bytes = seq_new()
+        report_to(t, &mut d)
+        p.detail = d
+    }
+}
+
+/// Whether a case has failed (so far).
+pub fn prop_failed(p: &Prop) -> bool {
+    return p.failed_case > 0
+}
+
+/// Whether the current run replays recorded choices (a shrink candidate or the final showing of the minimal case) and is not a fresh case. A loop body can use it to skip costly bookkeeping.
+pub fn prop_replaying(p: &Prop) -> bool {
+    return p.phase == phase_shrinking() || p.phase == phase_showing()
+}
+
+/// The current size: 0 at the first case, growing to the largest size at the last. For scaling inputs the `gen_` functions do not cover.
+pub fn gen_size(p: &Prop) -> i32 {
+    return p.size
+}
+
+/// Append the report of the property test to `out`. Passing: `assay: NAME: ok (N cases, seed S)`. Failing: a heading with the number of the failing case and the seed, how far the case was shrunk (draws are recorded random choices) and in how many replays, the values the `gen_` calls produced for the minimal case in call order, any `prop_note` lines, the `Check` report given to `prop_check`, and the `ASSAY_SEED` setting that reproduces the run.
+pub fn prop_report_to(p: &Prop, out: &mut bytes) {
+    append_str(out, "assay: ")
+    append_bytes(out, &p.name)
+    if p.failed_case == 0 {
+        append_str(out, ": ok (")
+        put_count(out, p.cases as i64, "case", "cases")
+        append_str(out, ", seed ")
+        append_i64_decimal(out, p.seed)
+        append_str(out, ")\n")
+        return
+    }
+    append_str(out, ": FAILED (case ")
+    append_i64_decimal(out, p.failed_case as i64)
+    append_str(out, " of ")
+    append_i64_decimal(out, p.cases as i64)
+    append_str(out, " falsified the property, seed ")
+    append_i64_decimal(out, p.seed)
+    append_str(out, ")\n  shrunk from ")
+    put_count(out, p.first_draws as i64, "draw", "draws")
+    append_str(out, " to ")
+    append_i64_decimal(out, len(p.best) as i64)
+    append_str(out, " in ")
+    put_count(out, p.replays as i64, "replay", "replays")
+    if p.exhausted {
+        append_str(out, " (replay limit reached; the case may not be minimal)")
+    }
+    append_str(out, "\n  minimal failing case:\n")
+    if len(p.log) == 0 {
+        append_str(out, "    (no values were generated)\n")
+    } else {
+        append_bytes(out, &p.log)
+    }
+    if p.flaky {
+        append_str(out, "  warning: the minimal case passed when it was replayed; the loop body does not depend only on the generated values\n")
+    }
+    if len(p.detail) > 0 {
+        append_str(out, "  check report of the minimal case:\n")
+        put_indented(out, &p.detail, 4)
+    }
+    if !p.seed_pinned {
+        append_str(out, "  reproduce with ASSAY_SEED=")
+        append_i64_decimal(out, p.seed)
+        push(out, '\n')
+    }
+}
+
+/// Finish the property test: return whether every case passed, and when one did not, write the report (`prop_report_to`) to standard output. A passing property prints nothing.
+pub fn prop_end(p: &Prop) -> bool {
+    if p.failed_case == 0 {
+        return true
+    }
+    var out: bytes = seq_new()
+    prop_report_to(p, &mut out)
+    let w = fs::write_all(1, &out)
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Recorded choices
+// ---------------------------------------------------------------------------
+
+// Every generator reduces to choices: unsigned numbers in `0..=m`, drawn at
+// random while generating and read back from a stream while replaying. A
+// generator maps choice 0 to its simplest value and small choices to simple
+// values, so that a shorter or smaller stream is a simpler case; that is all
+// the shrinker knows.
+
+fn stream_limit() -> i32 {
+    return 1000000
+}
+
+fn generating(p: &Prop) -> bool {
+    return p.phase == phase_generating()
+}
+
+// Read the next recorded choice, capped at `m`; 0 past the end of the
+// stream and outside the loop.
+fn take(p: &mut Prop, m: i64) -> i64 {
+    if p.phase != phase_shrinking() && p.phase != phase_showing() {
+        return 0
+    }
+    var v: i64 = 0
+    if p.pos < len(p.replay) {
+        v = p.replay[p.pos]
+        if ult(m, v) {
+            v = m
+        }
+    }
+    p.pos = p.pos + 1
+    if len(p.draws) >= stream_limit() {
+        return 0
+    }
+    push(p.draws, v)
+    return v
+}
+
+// Record a freshly drawn choice. Past the stream limit choices are 0.
+fn record(p: &mut Prop, v: i64) -> i64 {
+    if len(p.draws) >= stream_limit() {
+        return 0
+    }
+    push(p.draws, v)
+    return v
+}
+
+// A uniform choice in `0..=m`.
+fn choose(p: &mut Prop, m: i64) -> i64 {
+    if !generating(p) {
+        return take(p, m)
+    }
+    let v = uniform_u(&mut p.rng, m)
+    return record(p, v)
+}
+
+// Start a line of the case log, when this call is one the report shows: a
+// top-level generator call during the final showing of the minimal case.
+fn log_open(p: &mut Prop, label: &str) -> bool {
+    if p.phase != phase_showing() || p.depth != 0 || len(p.log) > 8192 {
+        return false
+    }
+    put_indent(&mut p.log, 4)
+    append_str(&mut p.log, label)
+    return true
+}
+
+fn log_range(p: &mut Prop, ty: &str, low: i64, high: i64) -> bool {
+    if !log_open(p, ty) {
+        return false
+    }
+    append_str(&mut p.log, " in [")
+    append_i64_decimal(&mut p.log, low)
+    append_str(&mut p.log, ", ")
+    append_i64_decimal(&mut p.log, high)
+    append_str(&mut p.log, "]")
+    return true
+}
+
+/// Add a line `LABEL = VALUE` to the description of the minimal failing case. It records only during the final showing run, so calling it in every run costs nothing.
+pub fn prop_note_i64(p: &mut Prop, label: &str, value: i64) {
+    if log_open(p, label) {
+        append_str(&mut p.log, " = ")
+        append_i64_decimal(&mut p.log, value)
+        push(p.log, '\n')
+    }
+}
+
+/// `prop_note_i64` for a byte-string value, quoted, escaped and cut to 200 bytes.
+pub fn prop_note_bytes(p: &mut Prop, label: &str, value: &[u8]) {
+    if log_open(p, label) {
+        append_str(&mut p.log, " = ")
+        put_quoted(&mut p.log, value, 200)
+        push(p.log, '\n')
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generators: integers
+// ---------------------------------------------------------------------------
+
+// The simplest value of a range: zero when it is inside, else the bound
+// nearest zero.
+fn origin(low: i64, high: i64) -> i64 {
+    if low > 0 {
+        return low
+    }
+    if high < 0 {
+        return high
+    }
+    return 0
+}
+
+fn min_u(a: i64, b: i64) -> i64 {
+    if ult(a, b) {
+        return a
+    }
+    return b
+}
+
+// The value of `low..=high` at choice `d`: the origin, then outwards from
+// it, alternating above and below (origin, +1, -1, +2, ...) until the
+// nearer bound is reached and then on towards the farther one. All
+// arithmetic wraps as unsigned, so the full `i64` range works.
+fn unzig(low: i64, high: i64, o: i64, d: i64) -> i64 {
+    let below = o - low
+    let above = high - o
+    let s = min_u(below, above)
+    if ule(d, s + s) {
+        if d & 1 == 1 {
+            return o + half(d + 1)
+        }
+        return o - half(d)
+    }
+    if ult(below, above) {
+        return o + (d - s)
+    }
+    return o - (d - s)
+}
+
+// The choice that `unzig` maps to `v`, for `v` in `low..=high`.
+fn zig(low: i64, high: i64, o: i64, v: i64) -> i64 {
+    let s = min_u(o - low, high - o)
+    if v >= o {
+        let up = v - o
+        if up == 0 {
+            return 0
+        }
+        if ule(up, s) {
+            return up + up - 1
+        }
+        return up + s
+    }
+    let down = o - v
+    if ule(down, s) {
+        return down + down
+    }
+    return down + s
+}
+
+// A value near an edge of `low..=high`: a bound, a bound's neighbour, the
+// origin, plus or minus one, or a power of two and its neighbours.
+fn edge_value(r: &mut Rng, low: i64, high: i64, o: i64) -> i64 {
+    let c = rng_below(r, 8)
+    var v = low
+    if c == 1 {
+        v = high
+    } else if c == 2 {
+        if low < high {
+            v = low + 1
+        }
+    } else if c == 3 {
+        v = high
+        if low < high {
+            v = high - 1
+        }
+    } else if c == 4 {
+        v = o
+    } else if c == 5 {
+        v = 1
+        if rng_below(r, 2) == 0 {
+            v = -1
+        }
+    } else if c >= 6 {
+        let one: i64 = 1
+        v = (one << rng_below(r, 63)) + rng_below(r, 3) - 1
+        if c == 7 {
+            v = -v
+        }
+    }
+    if v < low || v > high {
+        if c & 1 == 0 {
+            return low
+        }
+        return high
+    }
+    return v
+}
+
+// The choice for an integer in `low..=high`, biased: of 16 draws, 3 are
+// edge values, 2 are within 16 choices of the origin, 3 have a uniformly
+// chosen bit width, and 8 are uniform over the range.
+fn biased_choice(r: &mut Rng, low: i64, high: i64, o: i64, m: i64) -> i64 {
+    let pick = rng_below(r, 16)
+    if pick < 3 {
+        return zig(low, high, o, edge_value(r, low, high, o))
+    }
+    if pick < 5 {
+        return uniform_u(r, min_u(m, 16))
+    }
+    if pick < 8 {
+        let bits = rng_below(r, 64)
+        if bits == 0 {
+            return 0
+        }
+        let one: i64 = 1
+        let x = rng_next(r) & ((one << bits) - 1)
+        if ult(m, x) {
+            return uniform_u(r, m)
+        }
+        return x
+    }
+    return uniform_u(r, m)
+}
+
+// An integer in `low..=high` (`low <= high`), edge-biased when `biased`.
+fn draw_int(p: &mut Prop, low: i64, high: i64, biased: bool) -> i64 {
+    let o = origin(low, high)
+    let m = high - low
+    var d: i64 = 0
+    if !generating(p) {
+        d = take(p, m)
+    } else {
+        var fresh: i64 = 0
+        if biased {
+            fresh = biased_choice(&mut p.rng, low, high, o, m)
+        } else {
+            fresh = uniform_u(&mut p.rng, m)
+        }
+        d = record(p, fresh)
+    }
+    return unzig(low, high, o, d)
+}
+
+/// An `i64` in `low..=high` (reversed bounds are swapped; the full range is allowed), biased toward the values that break code: of every 16 results about 3 are edge values (the bounds and their neighbours, the value nearest zero, 1 and -1, powers of two and their neighbours), 2 lie within a few steps of zero, 3 have a random bit width and 8 are uniform. One choice; it shrinks toward zero, or toward the bound nearest zero.
+pub fn gen_i64(p: &mut Prop, low: i64, high: i64) -> i64 {
+    var a = low
+    var b = high
+    if a > b {
+        a = high
+        b = low
+    }
+    let v = draw_int(p, a, b, true)
+    if log_range(p, "i64", a, b) {
+        append_str(&mut p.log, ": ")
+        append_i64_decimal(&mut p.log, v)
+        push(p.log, '\n')
+    }
+    return v
+}
+
+/// `gen_i64` for `i32`: an edge-biased `i32` in `low..=high`.
+pub fn gen_i32(p: &mut Prop, low: i32, high: i32) -> i32 {
+    var a = low as i64
+    var b = high as i64
+    if a > b {
+        a = high as i64
+        b = low as i64
+    }
+    let v = draw_int(p, a, b, true)
+    if log_range(p, "i32", a, b) {
+        append_str(&mut p.log, ": ")
+        append_i64_decimal(&mut p.log, v)
+        push(p.log, '\n')
+    }
+    return v as i32
+}
+
+/// An `i64` in `low..=high` with every value equally likely (no edge bias). It shrinks like `gen_i64`.
+pub fn gen_uniform_i64(p: &mut Prop, low: i64, high: i64) -> i64 {
+    var a = low
+    var b = high
+    if a > b {
+        a = high
+        b = low
+    }
+    let v = draw_int(p, a, b, false)
+    if log_range(p, "uniform i64", a, b) {
+        append_str(&mut p.log, ": ")
+        append_i64_decimal(&mut p.log, v)
+        push(p.log, '\n')
+    }
+    return v
+}
+
+/// A uniform index in `0..n`, for choosing one of `n` alternatives. `n` below 1 gives 0. It shrinks toward 0, so list the simplest alternative first.
+pub fn gen_index(p: &mut Prop, n: i32) -> i32 {
+    var v: i64 = 0
+    if n > 1 {
+        v = choose(p, (n - 1) as i64)
+    }
+    if log_open(p, "index below ") {
+        append_i64_decimal(&mut p.log, n as i64)
+        append_str(&mut p.log, ": ")
+        append_i64_decimal(&mut p.log, v)
+        push(p.log, '\n')
+    }
+    return v as i32
+}
+
+/// A fair coin. It shrinks toward `false`.
+pub fn gen_bool(p: &mut Prop) -> bool {
+    let v = choose(p, 1) == 1
+    if log_open(p, "bool: ") {
+        put_bool(&mut p.log, v)
+        push(p.log, '\n')
+    }
+    return v
+}
+
+/// An index into `weights` chosen with probability proportional to its weight. Weights below 1 are never chosen; the sum must stay below 2^63 (weights that would take it past that are ignored). Returns -1 when no weight is positive. It shrinks toward the first positive weight.
+pub fn gen_weighted(p: &mut Prop, weights: &[i64]) -> i32 {
+    var total: i64 = 0
+    var counted = 0
+    for i in 0..len(weights) {
+        let w = weights[i]
+        if w > 0 && w <= max_i64() - total {
+            total = total + w
+            counted = i + 1
+        }
+    }
+    var index = -1
+    if total > 0 {
+        let u = choose(p, total - 1)
+        var sum: i64 = 0
+        for i in 0..counted {
+            let w = weights[i]
+            if w > 0 && w <= max_i64() - sum {
+                sum = sum + w
+                if u < sum {
+                    index = i
+                    break
+                }
+            }
+        }
+    }
+    if log_open(p, "weighted choice of ") {
+        append_i64_decimal(&mut p.log, len(weights) as i64)
+        append_str(&mut p.log, ": ")
+        append_i64_decimal(&mut p.log, index as i64)
+        push(p.log, '\n')
+    }
+    return index
+}
+
+// ---------------------------------------------------------------------------
+// Generators: floats
+// ---------------------------------------------------------------------------
+
+// 2 to the power `e`, for `e` in -1100..1100, by repeated squaring.
+fn pow2(e: i32) -> f64 {
+    var base = 2.0
+    var n = e
+    if n < 0 {
+        base = 0.5
+        n = -n
+    }
+    var result = 1.0
+    while n > 0 {
+        if n & 1 == 1 {
+            result = result * base
+        }
+        base = base * base
+        n = n >> 1
+    }
+    return result
+}
+
+// The special values as mantissa and exponent, simplest first: 0, 1, -1,
+// 0.5, -0.0, the machine epsilon, the smallest subnormal, the smallest
+// normal number, the largest finite number and its negative, then the
+// three that are not finite: both infinities and NaN.
+fn special_mantissa(i: i64) -> i64 {
+    if i == 0 || i == 4 || i == 12 { return 0 }
+    if i == 2 || i == 11 { return -1 }
+    if i == 8 { return 9007199254740991 }
+    if i == 9 { return -9007199254740991 }
+    return 1
+}
+
+fn special_exponent(i: i64) -> i64 {
+    if i == 3 { return -1 }
+    if i == 4 { return -1075 }
+    if i == 5 { return -52 }
+    if i == 6 { return -1074 }
+    if i == 7 { return -1022 }
+    if i == 8 || i == 9 { return 971 }
+    if i >= 10 { return 1024 }
+    return 0
+}
+
+// The float for a mantissa and an exponent: mantissa times two to the
+// exponent, with two reserved exponents: 1024 gives an infinity with the
+// mantissa's sign (NaN for zero), and -1075 gives negative zero for a zero
+// mantissa (and otherwise counts as -1074).
+fn float_of(mantissa: i64, exponent: i64) -> f64 {
+    let zero = 0.0
+    if exponent >= 1024 {
+        if mantissa > 0 {
+            return 1.0 / zero
+        }
+        if mantissa < 0 {
+            return -1.0 / zero
+        }
+        return zero / zero
+    }
+    if exponent <= -1075 {
+        if mantissa == 0 {
+            return -zero
+        }
+        return (mantissa as f64) * pow2(-1074)
+    }
+    return (mantissa as f64) * pow2(exponent as i32)
+}
+
+// A float as two choices, an integer mantissa up to 2^53 either way and an
+// exponent from -1075 to `top`, both spreading outwards from zero. While
+// generating, one draw in four is a special value (the first
+// `specials` of the table); otherwise the mantissa is an edge-biased
+// integer and the exponent is zero half of the time (so whole numbers are
+// common) and within 64 of zero the rest.
+fn draw_f64(p: &mut Prop, top: i64, specials: i64) -> f64 {
+    let limit: i64 = 9007199254740992
+    var mantissa: i64 = 0
+    var exponent: i64 = 0
+    if !generating(p) {
+        mantissa = unzig(-limit, limit, 0, take(p, limit + limit))
+        exponent = unzig(-1075, top, 0, take(p, top + 1075))
+    } else {
+        if rng_below(&mut p.rng, 4) == 0 {
+            let which = rng_below(&mut p.rng, specials)
+            mantissa = special_mantissa(which)
+            exponent = special_exponent(which)
+        } else {
+            mantissa = unzig(-limit, limit, 0, biased_choice(&mut p.rng, -limit, limit, 0, limit + limit))
+            if rng_below(&mut p.rng, 2) == 0 {
+                exponent = rng_range(&mut p.rng, -64, 64)
+            }
+        }
+        let m = record(p, zig(-limit, limit, 0, mantissa))
+        let e = record(p, zig(-1075, top, 0, exponent))
+        mantissa = unzig(-limit, limit, 0, m)
+        exponent = unzig(-1075, top, 0, e)
+    }
+    return float_of(mantissa, exponent)
+}
+
+/// Any `f64`: about one in four is a special value (0, 1, -1, 0.5, -0.0, the machine epsilon, the smallest subnormal and normal numbers, the largest finite number and its negative, both infinities, NaN), the rest are an edge-biased integer up to 2^53 in magnitude times a power of two from 2^-64 to 2^64, whole numbers being common. Two choices (mantissa and exponent); it shrinks toward 0.0, then toward small whole numbers.
+pub fn gen_f64(p: &mut Prop) -> f64 {
+    let v = draw_f64(p, 1024, 13)
+    if log_open(p, "f64: ") {
+        std::append_f64(&mut p.log, v)
+        push(p.log, '\n')
+    }
+    return v
+}
+
+/// `gen_f64` without the infinities and NaN: always a finite `f64` (a product too large for one becomes the largest finite number with its sign).
+pub fn gen_f64_finite(p: &mut Prop) -> f64 {
+    var v = draw_f64(p, 1023, 10)
+    if v > 1.7976931348623157e308 {
+        v = 1.7976931348623157e308
+    }
+    if v < -1.7976931348623157e308 {
+        v = -1.7976931348623157e308
+    }
+    if log_open(p, "finite f64: ") {
+        std::append_f64(&mut p.log, v)
+        push(p.log, '\n')
+    }
+    return v
+}
+
+/// An `f64` in `low..=high` for finite bounds: usually uniform (one of 2^53 evenly spaced points), and about one time in eight exactly `low` or `high`. If `low > high` or either is NaN the result is `low`. It shrinks toward `low`.
+pub fn gen_f64_range(p: &mut Prop, low: f64, high: f64) -> f64 {
+    let m: i64 = 9007199254740992
+    var v = low
+    if low <= high {
+        var d: i64 = 0
+        if !generating(p) {
+            d = take(p, m)
+        } else {
+            let pick = rng_below(&mut p.rng, 16)
+            var fresh: i64 = 0
+            if pick == 1 {
+                fresh = m
+            } else if pick > 1 {
+                fresh = (rng_next(&mut p.rng) >> 11) & (m - 1)
+            }
+            d = record(p, fresh)
+        }
+        if d == m {
+            v = high
+        } else if d > 0 {
+            let u = (d as f64) * 1.1102230246251565e-16
+            v = low * (1.0 - u) + high * u
+            if !(v >= low) {
+                v = low
+            }
+            if v > high {
+                v = high
+            }
+        }
+    }
+    if log_open(p, "f64 in [") {
+        std::append_f64(&mut p.log, low)
+        append_str(&mut p.log, ", ")
+        std::append_f64(&mut p.log, high)
+        append_str(&mut p.log, "]: ")
+        std::append_f64(&mut p.log, v)
+        push(p.log, '\n')
+    }
+    return v
+}
+
+// ---------------------------------------------------------------------------
+// Generators: collections
+// ---------------------------------------------------------------------------
+
+/// Whether to add another element to a collection that has `count` so far and may have at most `max_len`: the building block of every collection generator, for collections of your own types: `while assay::gen_more(&mut p, len(xs), 20) { push(xs, make(&mut p)) }`. While generating it continues with probability `s / (s + 2)` where `s` is the smaller of the size and `max_len`, giving lengths that average about `s / 2`. Each element is preceded by its own "one more" choice, which is what lets the shrinker delete elements from anywhere in the collection.
+pub fn gen_more(p: &mut Prop, count: i32, max_len: i32) -> bool {
+    if count >= max_len {
+        return false
+    }
+    if !generating(p) {
+        return take(p, 1) == 1
+    }
+    let s = min_i32(p.size, max_len) as i64
+    var fresh: i64 = 0
+    if rng_below(&mut p.rng, s + 2) < s {
+        fresh = 1
+    }
+    return record(p, fresh) == 1
+}
+
+fn log_len(p: &mut Prop, label: &str, n: i32) -> bool {
+    if !log_open(p, label) {
+        return false
+    }
+    append_str(&mut p.log, " (len ")
+    append_i64_decimal(&mut p.log, n as i64)
+    append_str(&mut p.log, "): ")
+    return true
+}
+
+fn log_ints(p: &mut Prop, v: &[i64]) {
+    push(p.log, '[')
+    let shown = min_i32(len(v), 32)
+    for i in 0..shown {
+        if i > 0 {
+            append_str(&mut p.log, ", ")
+        }
+        append_i64_decimal(&mut p.log, v[i])
+    }
+    if shown < len(v) {
+        append_str(&mut p.log, ", ...")
+    }
+    append_str(&mut p.log, "]\n")
+}
+
+/// A sequence of up to `max_len` edge-biased `i64` in `low..=high` (as `gen_i64`), its length scaled by the size (see `gen_more`). It shrinks by losing elements and by each element moving toward zero.
+pub fn gen_i64s(p: &mut Prop, low: i64, high: i64, max_len: i32) -> [i64] {
+    var a = low
+    var b = high
+    if a > b {
+        a = high
+        b = low
+    }
+    var out: [i64] = seq_new()
+    p.depth = p.depth + 1
+    while gen_more(p, len(out), max_len) {
+        push(out, draw_int(p, a, b, true))
+    }
+    p.depth = p.depth - 1
+    if log_range(p, "i64s", a, b) {
+        append_str(&mut p.log, " (len ")
+        append_i64_decimal(&mut p.log, len(out) as i64)
+        append_str(&mut p.log, "): ")
+        log_ints(p, &out)
+    }
+    return out
+}
+
+/// `gen_i64s` for `i32`.
+pub fn gen_i32s(p: &mut Prop, low: i32, high: i32, max_len: i32) -> [i32] {
+    var a = low as i64
+    var b = high as i64
+    if a > b {
+        a = high as i64
+        b = low as i64
+    }
+    var out: [i32] = seq_new()
+    var shown: [i64] = seq_new()
+    p.depth = p.depth + 1
+    while gen_more(p, len(out), max_len) {
+        let v = draw_int(p, a, b, true)
+        push(out, v as i32)
+        push(shown, v)
+    }
+    p.depth = p.depth - 1
+    if log_range(p, "i32s", a, b) {
+        append_str(&mut p.log, " (len ")
+        append_i64_decimal(&mut p.log, len(out) as i64)
+        append_str(&mut p.log, "): ")
+        log_ints(p, &shown)
+    }
+    return out
+}
+
+/// A uniformly random permutation of `0..n` (Fisher-Yates; empty for `n` below 1). It shrinks toward the identity `0, 1, ..., n - 1`.
+pub fn gen_permutation(p: &mut Prop, n: i32) -> [i32] {
+    var out: [i32] = seq_new()
+    var shown: [i64] = seq_new()
+    for i in 0..n {
+        push(out, i)
+    }
+    for i in 0..n - 1 {
+        let j = i + (choose(p, (n - 1 - i) as i64) as i32)
+        swap(out, i, j)
+    }
+    if log_len(p, "permutation", len(out)) {
+        for x in out {
+            push(shown, x as i64)
+        }
+        log_ints(p, &shown)
+    }
+    return out
+}
+
+// A byte: of 8 draws, 2 are from a list of awkward bytes, 2 are printable
+// ASCII and 4 are uniform. Choice `d` is byte `d`, so it shrinks to NUL.
+fn draw_byte(p: &mut Prop) -> u8 {
+    if !generating(p) {
+        return take(p, 255) as u8
+    }
+    let pick = rng_below(&mut p.rng, 8)
+    var v: i64 = 0
+    if pick < 2 {
+        let which = rng_below(&mut p.rng, 10)
+        if which == 1 { v = 255 }
+        if which == 2 { v = 127 }
+        if which == 3 { v = 128 }
+        if which == 4 { v = 10 }
+        if which == 5 { v = 32 }
+        if which == 6 { v = 97 }
+        if which == 7 { v = 34 }
+        if which == 8 { v = 92 }
+        if which == 9 { v = 13 }
+    } else if pick < 4 {
+        v = 32 + rng_below(&mut p.rng, 95)
+    } else {
+        v = rng_below(&mut p.rng, 256)
+    }
+    return record(p, v) as u8
+}
+
+fn log_bytes(p: &mut Prop, label: &str, v: &[u8]) {
+    if log_len(p, label, len(v)) {
+        put_quoted(&mut p.log, v, 64)
+        push(p.log, '\n')
+    }
+}
+
+/// A byte string of up to `max_len` arbitrary bytes, its length scaled by the size. A quarter of the bytes come from a list of awkward ones (NUL, 255, 127, 128, newline, carriage return, space, `a`, `"`, `\`), a quarter are printable ASCII, the rest are uniform. It shrinks by losing bytes and by each byte moving toward 0.
+pub fn gen_bytes(p: &mut Prop, max_len: i32) -> bytes {
+    var out: bytes = seq_new()
+    p.depth = p.depth + 1
+    while gen_more(p, len(out), max_len) {
+        push(out, draw_byte(p))
+    }
+    p.depth = p.depth - 1
+    log_bytes(p, "bytes", &out)
+    return out
+}
+
+/// A byte string of up to `max_len` bytes drawn uniformly from `alphabet` (empty when the alphabet is). It shrinks by losing bytes and by each moving toward the alphabet's first byte, so put the simplest symbol first.
+pub fn gen_from(p: &mut Prop, alphabet: &[u8], max_len: i32) -> bytes {
+    var out: bytes = seq_new()
+    let n = len(alphabet)
+    if n > 0 {
+        p.depth = p.depth + 1
+        while gen_more(p, len(out), max_len) {
+            push(out, alphabet[choose(p, (n - 1) as i64) as i32])
+        }
+        p.depth = p.depth - 1
+    }
+    log_bytes(p, "bytes over alphabet", &out)
+    return out
+}
+
+// The printable ASCII characters in order of simplicity: a-z, A-Z, 0-9,
+// space, then the punctuation in code order. `i` is 0 to 94.
+fn ascii_symbol(i: i32) -> u8 {
+    if i < 26 {
+        return (97 + i) as u8
+    }
+    if i < 52 {
+        return (65 + i - 26) as u8
+    }
+    if i < 62 {
+        return (48 + i - 52) as u8
+    }
+    if i == 62 {
+        return 32
+    }
+    var left = i - 63
+    for c in 33..127 {
+        let alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !alnum {
+            if left == 0 {
+                return c as u8
+            }
+            left = left - 1
+        }
+    }
+    return 126
+}
+
+/// A string of up to `max_len` printable ASCII characters (32 to 126), uniform. It shrinks by losing characters and by each moving toward `a` (lower-case letters are simplest, then upper-case, digits, space and punctuation).
+pub fn gen_ascii(p: &mut Prop, max_len: i32) -> bytes {
+    var out: bytes = seq_new()
+    p.depth = p.depth + 1
+    while gen_more(p, len(out), max_len) {
+        push(out, ascii_symbol(choose(p, 94) as i32))
+    }
+    p.depth = p.depth - 1
+    log_bytes(p, "ascii", &out)
+    return out
+}
+
+fn put_utf8(out: &mut bytes, cp: i32) {
+    if cp < 128 {
+        push(out, cp as u8)
+    } else if cp < 2048 {
+        push(out, (192 + (cp >> 6)) as u8)
+        push(out, (128 + (cp & 63)) as u8)
+    } else if cp < 65536 {
+        push(out, (224 + (cp >> 12)) as u8)
+        push(out, (128 + ((cp >> 6) & 63)) as u8)
+        push(out, (128 + (cp & 63)) as u8)
+    } else {
+        push(out, (240 + (cp >> 18)) as u8)
+        push(out, (128 + ((cp >> 12) & 63)) as u8)
+        push(out, (128 + ((cp >> 6) & 63)) as u8)
+        push(out, (128 + (cp & 63)) as u8)
+    }
+}
+
+// A code point: a choice of encoded width (1 byte half of the time, else
+// 2, 3 or 4 equally), then a position within that width's range, which one
+// time in four is its first or last (or, for 3 bytes, a neighbour of the
+// surrogate gap).
+fn draw_code_point(p: &mut Prop) -> i32 {
+    var class: i64 = 0
+    if !generating(p) {
+        class = take(p, 3)
+    } else {
+        var fresh: i64 = 0
+        if rng_below(&mut p.rng, 2) == 1 {
+            fresh = 1 + rng_below(&mut p.rng, 3)
+        }
+        class = record(p, fresh)
+    }
+    var m: i64 = 127
+    if class == 1 { m = 1919 }
+    if class == 2 { m = 61439 }
+    if class == 3 { m = 1048575 }
+    var d: i64 = 0
+    if !generating(p) {
+        d = take(p, m)
+    } else {
+        var fresh = uniform_u(&mut p.rng, m)
+        if rng_below(&mut p.rng, 4) == 0 {
+            let which = rng_below(&mut p.rng, 4)
+            fresh = 0
+            if which == 1 { fresh = m }
+            if which == 2 && class == 2 { fresh = 53247 }
+            if which == 3 && class == 2 { fresh = 53248 }
+        }
+        d = record(p, fresh)
+    }
+    let at = d as i32
+    if class == 0 {
+        return (97 + at) % 128
+    }
+    if class == 1 {
+        return 128 + at
+    }
+    if class == 2 {
+        if 2048 + at >= 55296 {
+            return 2048 + at + 2048
+        }
+        return 2048 + at
+    }
+    return 65536 + at
+}
+
+/// Valid UTF-8 text of up to `max_chars` code points of mixed encoded width: half are ASCII (all 128, control characters and NUL included), the rest are spread over the 2-, 3- and 4-byte ranges with extra weight on their first and last code points and the neighbours of the surrogate gap; surrogates never appear. The result has at most `4 * max_chars` bytes. It shrinks by losing code points and by each moving toward `a`.
+pub fn gen_utf8(p: &mut Prop, max_chars: i32) -> bytes {
+    var out: bytes = seq_new()
+    var count = 0
+    p.depth = p.depth + 1
+    while gen_more(p, count, max_chars) {
+        put_utf8(&mut out, draw_code_point(p))
+        count = count + 1
+    }
+    p.depth = p.depth - 1
+    log_bytes(p, "utf8", &out)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Benchmarks
+// ---------------------------------------------------------------------------
+
+/// The state of one benchmark: the calibration, the samples taken (milliseconds per batch of `iters` iterations) and a checksum that keeps measured work alive. Make one with `bench_begin` (or `bench_from_samples`), loop on `bench_running`, then read it with `bench_stats`, `bench_report` or `bench_compare`. Fields worth reading: `iters` (iterations per sample) and `samples`.
+pub struct Bench {
+    name: bytes,
+    want_samples: i32,
+    sample_ms: i64,
+    phase: i32,
+    iters: i64,
+    left: i64,
+    started: i64,
+    samples: [i64],
+    items: i64,
+    size_bytes: i64,
+    sink: i64,
+    kept: bool,
+    zero: i64,
+}
+
+/// What a benchmark measured, per iteration, in nanoseconds: the fastest sample, the median, the mean and the sample standard deviation (0 with fewer than two samples), over `samples` samples of `iters` iterations each. All zero when there are no samples.
+pub struct BenchStats {
+    samples: i32,
+    iters: i64,
+    min_ns: f64,
+    median_ns: f64,
+    mean_ns: f64,
+    stddev_ns: f64,
+}
+
+/// Start a benchmark called `name`. The defaults are 10 samples of at least 100 ms each, so a run takes a little over a second; change them with `bench_config`.
+pub fn bench_begin(name: &str) -> Bench {
+    return Bench {
+        name: std::bytes_from_str(name),
+        want_samples: 10,
+        sample_ms: 100,
+        phase: 0,
+        iters: 1,
+        left: 0,
+        started: 0,
+        samples: seq_new(),
+        items: 0,
+        size_bytes: 0,
+        sink: 0,
+        kept: false,
+        zero: (proc::self_pid() >> 31) as i64,
+    }
+}
+
+/// Set the number of samples (at least 1) and the least duration of one sample in milliseconds (at least 1). The clock, `net::monotonic_millis`, counts whole milliseconds, so a sample of N ms is known to about one part in N: keep it at 50 or more for figures worth comparing. Call it before the loop.
+pub fn bench_config(b: &mut Bench, samples: i32, sample_ms: i32) {
+    b.want_samples = max_i32(samples, 1)
+    b.sample_ms = max_i32(sample_ms, 1) as i64
+}
+
+/// Declare that one iteration processes `n` items; the report then gives items per second.
+pub fn bench_items(b: &mut Bench, n: i64) {
+    b.items = n
+}
+
+/// Declare that one iteration processes `n` bytes; the report then gives bytes per second.
+pub fn bench_bytes(b: &mut Bench, n: i64) {
+    b.size_bytes = n
+}
+
+// The end of a batch: read the clock and decide what follows.
+fn bench_turn(b: &mut Bench) -> bool {
+    let now = net::monotonic_millis()
+    if b.phase == 0 {
+        b.phase = 1
+        b.iters = 1
+    } else if b.phase == 1 {
+        // Calibrating: grow the batch until it lasts a sample's duration.
+        let spent = now - b.started
+        if spent >= b.sample_ms || b.iters >= 1000000000000 {
+            b.phase = 2
+        } else if spent < 2 {
+            b.iters = b.iters * 10
+        } else {
+            let grown = (b.iters * b.sample_ms * 11) / (spent * 10) + 1
+            if grown > b.iters {
+                b.iters = grown
+            } else {
+                b.iters = b.iters + 1
+            }
+        }
+    } else if b.phase == 2 {
+        push(b.samples, now - b.started)
+        if len(b.samples) >= b.want_samples {
+            b.phase = 3
+            return false
+        }
+    } else {
+        return false
+    }
+    b.left = b.iters
+    b.started = net::monotonic_millis()
+    return true
+}
+
+/// The loop condition of a benchmark: `while assay::bench_running(&mut b) { ...work... }`. Each `true` is one iteration to time. The first batches calibrate: the iteration count grows until one batch lasts a sample's duration (the last calibration batch doubles as warm-up and is not recorded); then the configured number of samples run with that count, and it returns `false`. Between batch ends a call costs a decrement and a compare; the loop's own overhead is part of what is measured, so very small bodies (a few nanoseconds) read high. After it has returned `false` it keeps returning `false`.
+pub fn bench_running(b: &mut Bench) -> bool {
+    if b.left > 1 {
+        b.left = b.left - 1
+        return true
+    }
+    return bench_turn(b)
+}
+
+/// Fold a result of the measured work into the benchmark's checksum, so that an optimising build (`--release`) cannot discard the work as unused. The checksum is printed by `bench_report`.
+pub fn bench_keep(b: &mut Bench, value: i64) {
+    b.sink = ((b.sink << 5) | ((b.sink >> 59) & 31)) ^ value
+    b.kept = true
+}
+
+/// `bench_keep` for a buffer the work produced: folds in its length and its first, middle and last bytes.
+pub fn bench_keep_bytes(b: &mut Bench, value: &[u8]) {
+    let n = len(value)
+    var v = n as i64
+    if n > 0 {
+        v = v * 16777216 + (value[0] as i64) * 65536 + (value[n / 2] as i64) * 256 + (value[n - 1] as i64)
+    }
+    bench_keep(b, v)
+}
+
+/// Return `value` unchanged, but computed from a run-time zero and the loop counter so that the optimiser has no constant to fold or hoist out of the loop, for an input that would otherwise be a compile-time constant: `let n = assay::bench_opaque(&b, 1000)`.
+pub fn bench_opaque(b: &Bench, value: i64) -> i64 {
+    return value ^ (b.left & b.zero)
+}
+
+/// The checksum accumulated by `bench_keep` (0 if it was never called).
+pub fn bench_checksum(b: &Bench) -> i64 {
+    return b.sink
+}
+
+/// A finished benchmark made from recorded figures: `sample_ms[i]` is the duration in milliseconds of sample `i`, each of `iters` iterations (below 1 is taken as 1). For comparing against a stored baseline, and for testing reports.
+pub fn bench_from_samples(name: &str, iters: i64, sample_ms: &[i64]) -> Bench {
+    var b = bench_begin(name)
+    b.phase = 3
+    b.iters = iters
+    if iters < 1 {
+        b.iters = 1
+    }
+    for ms in sample_ms {
+        push(b.samples, ms)
+    }
+    return b
+}
+
+/// The statistics of the samples taken so far; see `BenchStats`. The median of an even number of samples is the mean of the middle two.
+pub fn bench_stats(b: &Bench) -> BenchStats {
+    let n = len(b.samples)
+    var s = BenchStats { samples: n, iters: b.iters, min_ns: 0.0, median_ns: 0.0, mean_ns: 0.0, stddev_ns: 0.0 }
+    if n == 0 {
+        return s
+    }
+    let iters = b.iters as f64
+    var per: [f64] = seq_new()
+    var sum = 0.0
+    for ms in b.samples {
+        let v = (ms as f64) * 1000000.0 / iters
+        push(per, v)
+        sum = sum + v
+    }
+    std::sort_f64(&mut per)
+    s.min_ns = per[0]
+    if n % 2 == 1 {
+        s.median_ns = per[n / 2]
+    } else {
+        s.median_ns = (per[n / 2 - 1] + per[n / 2]) / 2.0
+    }
+    s.mean_ns = sum / (n as f64)
+    if n > 1 {
+        var squares = 0.0
+        for v in per {
+            squares = squares + (v - s.mean_ns) * (v - s.mean_ns)
+        }
+        s.stddev_ns = std::sqrt(squares / ((n - 1) as f64))
+    }
+    return s
+}
+
+// A duration given in nanoseconds, in the unit that keeps it readable.
+fn put_time(out: &mut bytes, ns: f64) {
+    if ns < 1000.0 {
+        std::append_f64_fixed(out, ns, 2)
+        append_str(out, " ns")
+    } else if ns < 1000000.0 {
+        std::append_f64_fixed(out, ns / 1000.0, 2)
+        append_str(out, " us")
+    } else if ns < 1000000000.0 {
+        std::append_f64_fixed(out, ns / 1000000.0, 2)
+        append_str(out, " ms")
+    } else {
+        std::append_f64_fixed(out, ns / 1000000000.0, 2)
+        append_str(out, " s")
+    }
+}
+
+// A rate per second with a decimal prefix (k, M, G): `40.96 MB/s` for
+// bytes, `500.00k items/s` for items.
+fn put_rate(out: &mut bytes, per_second: f64, as_bytes: bool) {
+    var scaled = per_second
+    var prefix: u8 = 0
+    if per_second >= 1000000000.0 {
+        scaled = per_second / 1000000000.0
+        prefix = 'G'
+    } else if per_second >= 1000000.0 {
+        scaled = per_second / 1000000.0
+        prefix = 'M'
+    } else if per_second >= 1000.0 {
+        scaled = per_second / 1000.0
+        prefix = 'k'
+    }
+    std::append_f64_fixed(out, scaled, 2)
+    if as_bytes {
+        push(out, ' ')
+    }
+    if prefix != 0 {
+        push(out, prefix)
+    }
+    if as_bytes {
+        append_str(out, "B/s")
+    } else {
+        append_str(out, " items/s")
+    }
+}
+
+/// Append the report of a benchmark to `out`: the median time per iteration with the sample and iteration counts, then the fastest sample, mean and standard deviation (also as a percentage of the mean), then the throughput at the median for a declared size (`bench_items`, `bench_bytes`, written like `1.61M items/s` and `40.96 MB/s`; prefixes are decimal, so 1 MB is 10^6 bytes), then the checksum when `bench_keep` was used. A benchmark with no samples reports `no samples`. A median of zero (the batch was faster than the clock can see) reports no throughput.
+pub fn bench_report(b: &Bench, out: &mut bytes) {
+    let s = bench_stats(b)
+    append_str(out, "bench ")
+    append_bytes(out, &b.name)
+    append_str(out, ": ")
+    if s.samples == 0 {
+        append_str(out, "no samples\n")
+        return
+    }
+    put_time(out, s.median_ns)
+    append_str(out, "/iter (median of ")
+    put_count(out, s.samples as i64, "sample", "samples")
+    append_str(out, " x ")
+    put_count(out, s.iters, "iteration", "iterations")
+    append_str(out, ")\n  min ")
+    put_time(out, s.min_ns)
+    append_str(out, ", mean ")
+    put_time(out, s.mean_ns)
+    append_str(out, ", stddev ")
+    put_time(out, s.stddev_ns)
+    if s.mean_ns > 0.0 {
+        append_str(out, " (")
+        std::append_f64_fixed(out, 100.0 * s.stddev_ns / s.mean_ns, 1)
+        append_str(out, "%)")
+    }
+    push(out, '\n')
+    if s.median_ns > 0.0 && (b.items > 0 || b.size_bytes > 0) {
+        append_str(out, "  throughput: ")
+        if b.items > 0 {
+            put_rate(out, (b.items as f64) * 1000000000.0 / s.median_ns, false)
+        }
+        if b.items > 0 && b.size_bytes > 0 {
+            append_str(out, ", ")
+        }
+        if b.size_bytes > 0 {
+            put_rate(out, (b.size_bytes as f64) * 1000000000.0 / s.median_ns, true)
+        }
+        push(out, '\n')
+    }
+    if b.kept {
+        append_str(out, "  checksum: ")
+        append_i64_decimal(out, b.sink)
+        push(out, '\n')
+    }
+}
+
+// The relative uncertainty of a benchmark's median: its coefficient of
+// variation plus the clock's one millisecond over the median sample.
+fn bench_noise(s: BenchStats) -> f64 {
+    var noise = 0.0
+    if s.mean_ns > 0.0 {
+        noise = s.stddev_ns / s.mean_ns
+    }
+    let sample_ms = s.median_ns * (s.iters as f64) / 1000000.0
+    if sample_ms > 0.0 {
+        noise = noise + 1.0 / sample_ms
+    } else {
+        noise = noise + 1.0
+    }
+    return noise
+}
+
+/// Compare two finished benchmarks: append a line saying how many times slower or faster `new` is than `base` (by median time per iteration) and return that ratio, `new / base`. A second line warns when the difference is within the noise: the two coefficients of variation plus the clock's resolution relative to each sample. Returns 0.0, and says so, when either has no samples or a zero median.
+pub fn bench_compare(base: &Bench, new: &Bench, out: &mut bytes) -> f64 {
+    let sb = bench_stats(base)
+    let sn = bench_stats(new)
+    append_str(out, "compare ")
+    append_bytes(out, &new.name)
+    append_str(out, " with ")
+    append_bytes(out, &base.name)
+    append_str(out, ": ")
+    if sb.samples == 0 || sn.samples == 0 || !(sb.median_ns > 0.0) || !(sn.median_ns > 0.0) {
+        append_str(out, "cannot compare (no samples, or a time too small to measure)\n")
+        return 0.0
+    }
+    let ratio = sn.median_ns / sb.median_ns
+    if ratio >= 1.0 {
+        std::append_f64_fixed(out, ratio, 2)
+        append_str(out, "x slower (")
+    } else {
+        std::append_f64_fixed(out, 1.0 / ratio, 2)
+        append_str(out, "x faster (")
+    }
+    put_time(out, sn.median_ns)
+    append_str(out, " against ")
+    put_time(out, sb.median_ns)
+    append_str(out, " per iteration)\n")
+    let noise = bench_noise(sb) + bench_noise(sn)
+    if std::fabs(ratio - 1.0) <= noise {
+        append_str(out, "  warning: the difference is within the measurement noise (about ")
+        std::append_f64_fixed(out, 100.0 * noise, 1)
+        append_str(out, "%)\n")
+    }
+    return ratio
+}

@@ -1,0 +1,84 @@
+// Measures `std::sort_i64` on shuffled input of several sizes, then compares
+// sorting shuffled input with sorting input that is already in order.
+//
+//     quarry build --manifest examples/bench/quarry.manifest
+//     ./examples/bench/quarry-out/bench
+//
+// Each iteration copies the input and sorts the copy, so the copy is part
+// of the measured time; the last benchmark measures the copy alone.
+
+use assay::Bench
+use assay::Rng
+
+fn shuffled(n: i32, seed: i64) -> [i64] {
+    var r = assay::rng(seed)
+    var v: [i64] = seq_new()
+    for i in 0..n {
+        push(v, assay::rng_next(&mut r))
+    }
+    return v
+}
+
+fn ascending(n: i32) -> [i64] {
+    var v: [i64] = seq_new()
+    for i in 0..n {
+        push(v, i as i64)
+    }
+    return v
+}
+
+fn copy_into(dst: &mut [i64], src: &[i64]) {
+    for i in 0..len(src) {
+        dst[i] = src[i]
+    }
+}
+
+fn name_for(prefix: &str, n: i32) -> str {
+    var name: bytes = seq_new()
+    std::append_str(&mut name, prefix)
+    std::append_i64_decimal(&mut name, n as i64)
+    return to_str(name)
+}
+
+// Time copy + sort of `input`. `sort` false measures the copy alone.
+fn measure(name: &str, input: &[i64], sort: bool) -> Bench {
+    var work = ascending(len(input))
+    var bn = assay::bench_begin(name)
+    assay::bench_config(&mut bn, 7, 60)
+    assay::bench_items(&mut bn, len(input) as i64)
+    while assay::bench_running(&mut bn) {
+        copy_into(&mut work, input)
+        if sort {
+            std::sort_i64(&mut work)
+        }
+        // Use one element of the result so that the work cannot be dropped.
+        let middle = len(work) / 2
+        assay::bench_keep(&mut bn, work[middle])
+    }
+    return bn
+}
+
+fn main() -> i32 {
+    var out: bytes = seq_new()
+    var n = 10
+    while n <= 100000 {
+        let input = shuffled(n, 42)
+        let bn = measure(&name_for("sort_i64 shuffled n=", n), &input, true)
+        assay::bench_report(&bn, &mut out)
+        print(&out)
+        out = seq_new()
+        n = n * 10
+    }
+    let random = shuffled(10000, 42)
+    let ordered = ascending(10000)
+    let a = measure("shuffled 10000", &random, true)
+    let c = measure("ordered 10000", &ordered, true)
+    let copy = measure("copy only 10000", &random, false)
+    assay::bench_report(&c, &mut out)
+    assay::bench_report(&copy, &mut out)
+    let ratio = assay::bench_compare(&a, &c, &mut out)
+    let again = measure("shuffled 10000 again", &random, true)
+    let same = assay::bench_compare(&a, &again, &mut out)
+    print(&out)
+    return 0
+}

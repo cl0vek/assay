@@ -1,0 +1,242 @@
+// A slice of mica's own test file (mica/tests/mica_test.cave: the strict
+// parsing tests and the helpers they use), rewritten with assay. The
+// original is unchanged; this copy exists to compare the two styles.
+//
+//     cave test examples/mica_parse_test.cave --dep assay=src --dep mica=../mica/src
+//
+// What changed:
+//   - `is_text`, `shows`, `same_error`, `fails`, `bad`, `all_valid` and
+//     `all_invalid` each printed their own "got:/wanted:" lines and returned
+//     a bool to be chained with `&&`. They now record into a Check; each
+//     list entry is a labelled row, and all rows run.
+//   - `kind_code(kind) -> i32` existed because enums have no `==`. Errors
+//     are compared as their message text, which also checks the offset.
+//   - `vb` stopped the test process with `proc::exit_now(90)` when a fixture
+//     did not parse. It now records a failure that names the text.
+//   - `ascending` printed "wrong order:" and two versions; it now says which
+//     pair and which of the four comparisons disagreed.
+
+use std::Result
+use mica::Version
+use mica::ErrorKind
+use mica::Error
+use assay::Check
+
+fn b(text: &str) -> bytes {
+    return std::bytes_from_str(text)
+}
+
+fn i64_max() -> i64 {
+    return 9223372036854775807
+}
+
+// The words of a space-separated list.
+fn words(list: &str) -> [bytes] {
+    var out: [bytes] = seq_new()
+    var cur: bytes = seq_new()
+    for i in 0..len(list) {
+        if list[i] == ' ' {
+            if len(cur) > 0 {
+                push(out, cur)
+                cur = seq_new()
+            }
+        } else {
+            push(cur, list[i])
+        }
+    }
+    if len(cur) > 0 {
+        push(out, cur)
+    }
+    return out
+}
+
+fn text_of(x: &Version) -> bytes {
+    var out: bytes = seq_new()
+    mica::format(x, &mut out)
+    return out
+}
+
+fn error_text(e: Error) -> bytes {
+    var out: bytes = seq_new()
+    mica::append_error(&mut out, e)
+    return out
+}
+
+// A version from text that must be valid; a failure is recorded otherwise.
+fn v(t: &mut Check, text: &[u8]) -> Version {
+    match mica::parse(text) {
+        Ok(x) => { return x }
+        Err(e) => {
+            assay::note_bytes(t, "fixture", text)
+            let msg = error_text(e)
+            assay::fail_bytes(t, "the fixture is not a version", &msg)
+            return mica::version(0, 0, 0)
+        }
+    }
+}
+
+// Strict parse of `text` fails with `kind` at `offset`.
+fn bad(t: &mut Check, text: &str, kind: ErrorKind, offset: i32) {
+    assay::next_row(t, text)
+    let want = error_text(Error { kind: kind, offset: offset })
+    let src = b(text)
+    match mica::parse(&src) {
+        Ok(x) => {
+            let got = text_of(&x)
+            assay::note_bytes(t, "wanted the error", &want)
+            assay::fail_bytes(t, "expected an error, parsed", &got)
+        }
+        Err(e) => {
+            let got = error_text(e)
+            assay::eq_bytes(t, &got, &want, "error")
+        }
+    }
+}
+
+// Every word of `list` parses strictly and formats back to itself.
+fn all_valid(t: &mut Check, list: &str) {
+    let ws = words(list)
+    assay::gt_i32(t, len(ws), 0, "the list is not empty")
+    for w in &ws {
+        assay::next_row_bytes(t, w)
+        match mica::parse(w) {
+            Ok(x) => {
+                let back = text_of(&x)
+                assay::eq_bytes(t, &back, w, "round trip")
+                assay::check(t, mica::is_valid(&x), "is_valid")
+            }
+            Err(e) => {
+                let msg = error_text(e)
+                assay::fail_bytes(t, "should be valid", &msg)
+            }
+        }
+    }
+}
+
+// No word of `list` parses strictly.
+fn all_invalid(t: &mut Check, list: &str) {
+    let ws = words(list)
+    assay::gt_i32(t, len(ws), 0, "the list is not empty")
+    for w in &ws {
+        assay::next_row_bytes(t, w)
+        assay::is_err(t, mica::parse(w), "should be invalid")
+    }
+}
+
+// The words of `chain` are in strictly ascending precedence: every pair is
+// checked, both ways round.
+fn ascending(t: &mut Check, chain: &str) {
+    let ws = words(chain)
+    var vs: [Version] = seq_new()
+    for w in &ws {
+        push(vs, v(t, w))
+    }
+    assay::gt_i32(t, len(vs), 1, "the chain has at least two versions")
+    for i in 0..len(vs) {
+        for j in 0..len(vs) {
+            var want = 0
+            if i < j {
+                want = -1
+            }
+            if i > j {
+                want = 1
+            }
+            var label = std::clone_bytes(&ws[i])
+            std::append_str(&mut label, " against ")
+            std::append_bytes(&mut label, &ws[j])
+            assay::next_row_bytes(t, &label)
+            assay::eq_i32(t, mica::compare(&vs[i], &vs[j]), want, "compare")
+            assay::eq_i32(t, mica::compare_total(&vs[i], &vs[j]), want, "compare_total")
+            assay::eq_bool(t, mica::eq(&vs[i], &vs[j]), want == 0, "eq")
+            assay::eq_bool(t, mica::lt(&vs[i], &vs[j]), want < 0, "lt")
+        }
+    }
+}
+
+fn test_semver_org_valid_build() -> bool {
+    var t = assay::begin("semver.org valid, with build")
+    all_valid(&mut t, "1.1.2-prerelease+meta 1.1.2+meta 1.1.2+meta-valid 1.0.0-alpha-a.b-c-somethinglong+build.1-aef.1-its-okay 1.0.0-rc.1+build.1 2.0.0-rc.1+build.123 2.0.0+build.1848 1.0.0-alpha+beta 1.2.3----RC-SNAPSHOT.12.9.1--.12+788 1.2.3----R-S.12.9.1--.12+meta 1.0.0+0.build.1-rc.10000aaa-kk-0.1")
+    return assay::end(&t)
+}
+
+fn test_semver_org_invalid_shape() -> bool {
+    var t = assay::begin("semver.org invalid shape")
+    all_invalid(&mut t, "1 1.2 +invalid -invalid -invalid+invalid -invalid.01 alpha alpha.beta alpha.beta.1 alpha.1 alpha+beta alpha_beta alpha. alpha.. beta -alpha. 1.2.3.DEV 1.2-SNAPSHOT 1.2-RC-SNAPSHOT -1.0.3-gamma+b7718 +justmeta")
+    return assay::end(&t)
+}
+
+fn test_semver_org_invalid_leading_zero() -> bool {
+    var t = assay::begin("semver.org leading zero")
+    all_invalid(&mut t, "01.1.1 1.01.1 1.1.01 00.0.0 0.00.0 0.0.00")
+    return assay::end(&t)
+}
+
+fn test_parse_fields() -> bool {
+    var t = assay::begin("fields")
+    let x = v(&mut t, &b("1.22.333-rc.1+build.5"))
+    assay::eq_i64(&mut t, x.major, 1, "major")
+    assay::eq_i64(&mut t, x.minor, 22, "minor")
+    assay::eq_i64(&mut t, x.patch, 333, "patch")
+    assay::eq_str(&mut t, &x.pre, "rc.1", "pre-release")
+    assay::eq_str(&mut t, &x.build, "build.5", "build")
+    assay::check(&mut t, mica::is_prerelease(&x), "is_prerelease")
+    return assay::end(&t)
+}
+
+fn test_parse_largest_numbers() -> bool {
+    var t = assay::begin("largest numbers")
+    let x = v(&mut t, &b("9223372036854775807.9223372036854775807.9223372036854775807"))
+    assay::eq_i64(&mut t, x.major, i64_max(), "major")
+    assay::eq_i64(&mut t, x.minor, i64_max(), "minor")
+    assay::eq_i64(&mut t, x.patch, i64_max(), "patch")
+    let shown = text_of(&x)
+    assay::eq_str(&mut t, &shown, "9223372036854775807.9223372036854775807.9223372036854775807", "formatted")
+    return assay::end(&t)
+}
+
+fn test_parse_number_too_large_each_part() -> bool {
+    var t = assay::begin("number too large")
+    bad(&mut t, "9223372036854775808.0.0", ErrorKind::NumberTooLarge, 0)
+    bad(&mut t, "0.9223372036854775808.0", ErrorKind::NumberTooLarge, 2)
+    bad(&mut t, "0.0.9223372036854775808", ErrorKind::NumberTooLarge, 4)
+    bad(&mut t, "0.0.92233720368547758070", ErrorKind::NumberTooLarge, 4)
+    bad(&mut t, "18446744073709551616.0.0", ErrorKind::NumberTooLarge, 0)
+    bad(&mut t, "18446744073709551617.0.0", ErrorKind::NumberTooLarge, 0)
+    return assay::end(&t)
+}
+
+fn test_error_expected_dot() -> bool {
+    var t = assay::begin("expected dot")
+    bad(&mut t, "1", ErrorKind::ExpectedDot, 1)
+    bad(&mut t, "1.2", ErrorKind::ExpectedDot, 3)
+    bad(&mut t, "12.34", ErrorKind::ExpectedDot, 5)
+    bad(&mut t, "1.2-SNAPSHOT", ErrorKind::ExpectedDot, 3)
+    bad(&mut t, "1.2-RC-SNAPSHOT", ErrorKind::ExpectedDot, 3)
+    bad(&mut t, "1-alpha", ErrorKind::ExpectedDot, 1)
+    bad(&mut t, "1+build", ErrorKind::ExpectedDot, 1)
+    bad(&mut t, "1,2,3", ErrorKind::ExpectedDot, 1)
+    bad(&mut t, "1 .2.3", ErrorKind::ExpectedDot, 1)
+    bad(&mut t, "0x1.2.3", ErrorKind::ExpectedDot, 1)
+    return assay::end(&t)
+}
+
+fn test_error_leading_zero() -> bool {
+    var t = assay::begin("leading zero")
+    bad(&mut t, "01.1.1", ErrorKind::LeadingZero, 0)
+    bad(&mut t, "1.01.1", ErrorKind::LeadingZero, 2)
+    bad(&mut t, "1.1.01", ErrorKind::LeadingZero, 4)
+    bad(&mut t, "00.0.0", ErrorKind::LeadingZero, 0)
+    bad(&mut t, "1.2.3-0123", ErrorKind::LeadingZero, 6)
+    bad(&mut t, "1.2.3-0123.0123", ErrorKind::LeadingZero, 6)
+    bad(&mut t, "1.2.3-rc.01", ErrorKind::LeadingZero, 9)
+    bad(&mut t, "1.2.3-00", ErrorKind::LeadingZero, 6)
+    bad(&mut t, "1.2.3-1.2.03+b", ErrorKind::LeadingZero, 10)
+    return assay::end(&t)
+}
+
+// The precedence example of SemVer 2.0.0 section 11.
+fn test_precedence_chain() -> bool {
+    var t = assay::begin("precedence")
+    ascending(&mut t, "1.0.0-alpha 1.0.0-alpha.1 1.0.0-alpha.beta 1.0.0-beta 1.0.0-beta.2 1.0.0-beta.11 1.0.0-rc.1 1.0.0")
+    return assay::end(&t)
+}

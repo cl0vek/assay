@@ -1,0 +1,4578 @@
+// Tests for Assay, written with Assay. Run from the package directory:
+//
+//     cave test tests/assay_test.cave --dep assay=src
+//
+// The tests of failure reports render the report of an inner `Check` (or
+// `Prop`, or `Bench`) into a buffer and compare it byte for byte with the
+// expected text; the comparison itself rests on `std::bytes_eq`.
+//
+// The SplitMix64 vectors are the outputs of Vigna's reference `splitmix64.c`
+// for seeds 1234567 and 0, recomputed with an independent Python script.
+//
+// Some tests write files (golden files, the marker of a forked child). They
+// go to the directory named by `scratch()` below, or to `$TMPDIR` when that
+// is set.
+
+use std::Option
+use std::Result
+use assay::Check
+use assay::Prop
+use assay::Bench
+
+// The directory for files the tests create.
+fn scratch() -> str {
+    return "/tmp"
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn b(text: &str) -> bytes {
+    return std::bytes_from_str(text)
+}
+
+// Append one line of expected text.
+fn ln(out: &mut bytes, text: &str) {
+    std::append_str(out, text)
+    push(out, '\n')
+}
+
+// A path in the scratch directory, unique to this process and `name`.
+fn scratch_path(name: &str) -> str {
+    var path: bytes = seq_new()
+    var dir: bytes = seq_new()
+    if assay::env_get("TMPDIR", &mut dir) && len(dir) > 0 && is_utf8(dir) {
+        std::append_bytes(&mut path, &dir)
+    } else {
+        std::append_str(&mut path, &scratch())
+    }
+    std::append_str(&mut path, "/assay-test-")
+    std::append_i64_decimal(&mut path, proc::self_pid() as i64)
+    push(path, '-')
+    std::append_str(&mut path, name)
+    return to_str(path)
+}
+
+fn put_file(path: &str, data: &str) -> bool {
+    match fs::create_or_truncate(path) {
+        Ok(f) => {
+            let fd = fs::into_fd(f)
+            let w = fs::write_str(fd, data)
+            let c = fs::close_fd(fd)
+            return w
+        }
+        Err(e) => {
+            return false
+        }
+    }
+}
+
+fn file_is(m: &mut Check, path: &str, want: &str, what: &str) -> bool {
+    match fs::read_all(path) {
+        Ok(data) => {
+            return assay::eq_str(m, &data, want, what)
+        }
+        Err(e) => {
+            return assay::fail(m, "the file cannot be read")
+        }
+    }
+}
+
+fn file_exists(path: &str) -> bool {
+    match fs::read_all(path) {
+        Ok(data) => {
+            return true
+        }
+        Err(e) => {
+            return false
+        }
+    }
+}
+
+fn unlink(path: &str) {
+    let r = fs::remove(path)
+}
+
+// Whether the report of `t` is exactly `want`.
+fn report_is(t: &Check, want: &str) -> bool {
+    var out: bytes = seq_new()
+    assay::report_to(t, &mut out)
+    var m = assay::begin("report")
+    assay::eq_str(&mut m, &out, want, "report text")
+    return assay::end(&m)
+}
+
+fn report_is_bytes(t: &Check, want: &bytes) -> bool {
+    var out: bytes = seq_new()
+    assay::report_to(t, &mut out)
+    var m = assay::begin("report")
+    assay::eq_bytes(&mut m, &out, want, "report text")
+    return assay::end(&m)
+}
+
+fn prop_report_is(p: &Prop, want: &bytes) -> bool {
+    var out: bytes = seq_new()
+    assay::prop_report_to(p, &mut out)
+    var m = assay::begin("property report")
+    assay::eq_bytes(&mut m, &out, want, "report text")
+    return assay::end(&m)
+}
+
+fn bench_report_is(bn: &Bench, want: &bytes) -> bool {
+    var out: bytes = seq_new()
+    assay::bench_report(bn, &mut out)
+    var m = assay::begin("bench report")
+    assay::eq_bytes(&mut m, &out, want, "report text")
+    return assay::end(&m)
+}
+
+fn escaped_is(m: &mut Check, text: &[u8], want: &str) -> bool {
+    var out: bytes = seq_new()
+    assay::escape(text, &mut out)
+    return assay::eq_str(m, &out, want, want)
+}
+
+fn diff_is(want_text: &str, got_text: &str, changed: i32, want: &bytes) -> bool {
+    var out: bytes = seq_new()
+    let n = assay::diff_lines(&b(want_text), &b(got_text), &mut out)
+    var m = assay::begin("diff")
+    assay::eq_i32(&mut m, n, changed, "changed lines")
+    assay::eq_bytes(&mut m, &out, want, "diff text")
+    return assay::end(&m)
+}
+
+fn i64_min() -> i64 {
+    let m: i64 = -9223372036854775807
+    return m - 1
+}
+
+fn i64_max() -> i64 {
+    return 9223372036854775807
+}
+
+fn nan() -> f64 {
+    let z = 0.0
+    return z / z
+}
+
+fn inf() -> f64 {
+    let z = 0.0
+    return 1.0 / z
+}
+
+fn i3(a: i64, c: i64, d: i64) -> [i64] {
+    var v: [i64] = seq_new()
+    push(v, a)
+    push(v, c)
+    push(v, d)
+    return v
+}
+
+fn words(a: &str, c: &str, d: &str) -> [bytes] {
+    var v: [bytes] = seq_new()
+    push(v, b(a))
+    push(v, b(c))
+    push(v, b(d))
+    return v
+}
+
+// ---------------------------------------------------------------------------
+// escape
+// ---------------------------------------------------------------------------
+
+fn test_escape_plain_text_is_copied() -> bool {
+    var m = assay::begin("escape")
+    escaped_is(&mut m, &b("hello, world ~!"), "hello, world ~!")
+    escaped_is(&mut m, &b(""), "")
+    return assay::end(&m)
+}
+
+fn test_escape_named_escapes() -> bool {
+    var m = assay::begin("escape")
+    escaped_is(&mut m, &b("a\nb\rc\td\0e"), "a\\nb\\rc\\td\\0e")
+    escaped_is(&mut m, &b("q\"q\\q"), "q\\\"q\\\\q")
+    return assay::end(&m)
+}
+
+fn test_escape_control_bytes_as_hex() -> bool {
+    var raw: bytes = seq_new()
+    push(raw, 1)
+    push(raw, 27)
+    push(raw, 31)
+    push(raw, 127)
+    var m = assay::begin("escape")
+    escaped_is(&mut m, &raw, "\\x01\\x1B\\x1F\\x7F")
+    return assay::end(&m)
+}
+
+fn test_escape_keeps_valid_utf8() -> bool {
+    var m = assay::begin("escape")
+    escaped_is(&mut m, &b("café €5 𝄞"), "café €5 𝄞")
+    return assay::end(&m)
+}
+
+fn test_escape_invalid_utf8_as_hex() -> bool {
+    var raw: bytes = seq_new()
+    push(raw, 'a')
+    push(raw, 255)
+    push(raw, 195)
+    push(raw, 'b')
+    push(raw, 128)
+    var m = assay::begin("escape")
+    escaped_is(&mut m, &raw, "a\\xFF\\xC3b\\x80")
+    return assay::end(&m)
+}
+
+fn test_escape_overlong_and_surrogate_as_hex() -> bool {
+    var raw: bytes = seq_new()
+    // C0 80 (overlong NUL), ED A0 80 (a surrogate), F4 90 80 80 (> U+10FFFF).
+    push(raw, 192)
+    push(raw, 128)
+    push(raw, 237)
+    push(raw, 160)
+    push(raw, 128)
+    push(raw, 244)
+    push(raw, 144)
+    push(raw, 128)
+    push(raw, 128)
+    var m = assay::begin("escape")
+    escaped_is(&mut m, &raw, "\\xC0\\x80\\xED\\xA0\\x80\\xF4\\x90\\x80\\x80")
+    return assay::end(&m)
+}
+
+fn test_escape_truncated_sequence_as_hex() -> bool {
+    var raw: bytes = seq_new()
+    push(raw, 'x')
+    push(raw, 226)
+    push(raw, 130)
+    var m = assay::begin("escape")
+    escaped_is(&mut m, &raw, "x\\xE2\\x82")
+    return assay::end(&m)
+}
+
+fn test_escape_c1_controls_as_hex() -> bool {
+    var raw: bytes = seq_new()
+    // U+0085 (next line) is valid UTF-8, C2 85, but invisible.
+    push(raw, 194)
+    push(raw, 133)
+    // U+00A0 is the first code point shown as itself.
+    push(raw, 194)
+    push(raw, 161)
+    var m = assay::begin("escape")
+    escaped_is(&mut m, &raw, "\\xC2\\x85¡")
+    return assay::end(&m)
+}
+
+fn test_escape_appends_to_existing_output() -> bool {
+    var out = b("seen: ")
+    assay::escape(&b("a\tb"), &mut out)
+    var m = assay::begin("escape")
+    assay::eq_str(&mut m, &out, "seen: a\\tb", "appended")
+    return assay::end(&m)
+}
+
+// ---------------------------------------------------------------------------
+// The record: begin, ok, end, report_to
+// ---------------------------------------------------------------------------
+
+fn test_new_check_is_ok() -> bool {
+    let t = assay::begin("fresh")
+    return assay::ok(&t) && assay::failures(&t) == 0 && assay::end(&t)
+}
+
+fn test_report_of_passing_test() -> bool {
+    var t = assay::begin("sums")
+    assay::eq_i64(&mut t, 2, 2, "a")
+    assay::check(&mut t, true, "b")
+    return report_is(&t, "assay: sums: ok (2 checks)\n")
+}
+
+fn test_report_of_one_passing_check_is_singular() -> bool {
+    var t = assay::begin("one")
+    assay::check(&mut t, true, "b")
+    return report_is(&t, "assay: one: ok (1 check)\n")
+}
+
+fn test_report_of_no_checks() -> bool {
+    let t = assay::begin("nothing")
+    return report_is(&t, "assay: nothing: ok (0 checks)\n")
+}
+
+fn test_assertions_return_their_verdict() -> bool {
+    var t = assay::begin("verdicts")
+    let a = assay::eq_i64(&mut t, 1, 1, "same")
+    let c = assay::eq_i64(&mut t, 1, 2, "different")
+    return a && !c
+}
+
+fn test_failure_makes_check_not_ok() -> bool {
+    var t = assay::begin("bad")
+    assay::check(&mut t, false, "x")
+    return !assay::ok(&t) && assay::failures(&t) == 1
+}
+
+fn test_counts_checks_and_failures() -> bool {
+    var t = assay::begin("counts")
+    assay::check(&mut t, true, "a")
+    assay::check(&mut t, false, "b")
+    assay::eq_i32(&mut t, 1, 2, "c")
+    assay::eq_i32(&mut t, 2, 2, "d")
+    return t.checks == 4 && t.failed == 2 && assay::failures(&t) == 2
+}
+
+fn test_end_returns_true_when_all_held() -> bool {
+    var t = assay::begin("fine")
+    assay::eq_bool(&mut t, true, true, "flag")
+    return assay::end(&t)
+}
+
+fn test_end_returns_false_after_a_failure() -> bool {
+    var t = assay::begin("expected failure (this output is part of the test)")
+    assay::set_limit(&mut t, 1)
+    assay::check(&mut t, false, "deliberate")
+    return !assay::end(&t)
+}
+
+fn test_report_accumulates_every_failure() -> bool {
+    var t = assay::begin("several")
+    assay::check(&mut t, false, "first")
+    assay::check(&mut t, true, "fine")
+    assay::is_false(&mut t, true, "second")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: several: FAILED (2 of 3 checks failed)")
+    ln(&mut w, "  1) first: expected true, got false")
+    ln(&mut w, "  2) second: expected false, got true")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_first_failure_wins_with_ok() -> bool {
+    var t = assay::begin("stop early")
+    assay::check(&mut t, false, "first")
+    if assay::ok(&t) {
+        assay::check(&mut t, false, "never reached")
+    }
+    return report_is(&t, "assay: stop early: FAILED (1 of 1 check failed)\n  1) first: expected true, got false\n")
+}
+
+fn test_empty_what_is_left_out() -> bool {
+    var t = assay::begin("anonymous")
+    assay::check(&mut t, false, "")
+    return report_is(&t, "assay: anonymous: FAILED (1 of 1 check failed)\n  1) expected true, got false\n")
+}
+
+fn test_fail_records_the_message() -> bool {
+    var t = assay::begin("unreachable")
+    let r = assay::fail(&mut t, "the parser accepted a bad header")
+    return !r && report_is(&t, "assay: unreachable: FAILED (1 of 1 check failed)\n  1) the parser accepted a bad header\n")
+}
+
+fn test_fail_bytes_escapes_the_detail() -> bool {
+    var t = assay::begin("detail")
+    let r = assay::fail_bytes(&mut t, "unexpected token", &b("a\tb"))
+    return !r && report_is(&t, "assay: detail: FAILED (1 of 1 check failed)\n  1) unexpected token: \"a\\tb\"\n")
+}
+
+fn test_limit_truncates_the_report() -> bool {
+    var t = assay::begin("flood")
+    assay::set_limit(&mut t, 2)
+    for i in 0..10 {
+        assay::check(&mut t, false, "again")
+    }
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: flood: FAILED (10 of 10 checks failed)")
+    ln(&mut w, "  1) again: expected true, got false")
+    ln(&mut w, "  2) again: expected true, got false")
+    ln(&mut w, "  ... 8 more failures not shown (limit 2)")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_default_limit_is_five() -> bool {
+    var t = assay::begin("flood")
+    for i in 0..6 {
+        assay::check(&mut t, false, "x")
+    }
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("default limit")
+    assay::contains_str(&mut m, &out, "  5) x: ", "fifth shown")
+    assay::lacks_str(&mut m, &out, "  6) ", "sixth hidden")
+    assay::ends_with_str(&mut m, &out, "  ... 1 more failure not shown (limit 5)\n", "summary")
+    return assay::end(&m)
+}
+
+fn test_limit_below_one_is_one() -> bool {
+    var t = assay::begin("flood")
+    assay::set_limit(&mut t, 0)
+    assay::check(&mut t, false, "x")
+    assay::check(&mut t, false, "y")
+    return report_is(&t, "assay: flood: FAILED (2 of 2 checks failed)\n  1) x: expected true, got false\n  ... 1 more failure not shown (limit 1)\n")
+}
+
+fn test_a_flood_of_failures_stays_small() -> bool {
+    var t = assay::begin("flood")
+    let long = b("this output is long enough to matter when it is repeated a hundred thousand times")
+    for i in 0..100000 {
+        assay::eq_str(&mut t, &long, "something else entirely", "row output")
+    }
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("bounded")
+    assay::eq_i64(&mut m, assay::failures(&t), 100000, "all counted")
+    assay::lt_i32(&mut m, len(out), 4000, "report size")
+    return assay::end(&m)
+}
+
+// ---------------------------------------------------------------------------
+// Sections, rows and notes
+// ---------------------------------------------------------------------------
+
+fn test_section_tags_failures() -> bool {
+    var t = assay::begin("parts")
+    assay::section(&mut t, "decode")
+    assay::check(&mut t, false, "x")
+    assay::section(&mut t, "encode")
+    assay::check(&mut t, false, "y")
+    assay::section(&mut t, "")
+    assay::check(&mut t, false, "z")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: parts: FAILED (3 of 3 checks failed)")
+    ln(&mut w, "  1) [decode] x: expected true, got false")
+    ln(&mut w, "  2) [encode] y: expected true, got false")
+    ln(&mut w, "  3) z: expected true, got false")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_row_tags_failures_and_counts_rows() -> bool {
+    var t = assay::begin("table")
+    for i in 0..4 {
+        assay::row(&mut t, i as i64)
+        assay::check(&mut t, i != 2, "cell")
+    }
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: table: FAILED (1 of 4 checks failed)")
+    ln(&mut w, "  1) [row 2] cell: expected true, got false")
+    ln(&mut w, "  rows: 1 of 4 failed")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_row_counts_a_row_once_however_many_failures() -> bool {
+    var t = assay::begin("table")
+    assay::row(&mut t, 0)
+    assay::check(&mut t, false, "a")
+    assay::check(&mut t, false, "b")
+    assay::row(&mut t, 1)
+    assay::check(&mut t, true, "a")
+    return t.rows == 2 && t.rows_failed == 1 && t.failed == 2
+}
+
+fn test_row_label_is_shown_escaped() -> bool {
+    var t = assay::begin("table")
+    assay::row_label(&mut t, 7, &b("in\tput"))
+    assay::check(&mut t, false, "cell")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: table: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) [row 7: in\\tput] cell: expected true, got false")
+    ln(&mut w, "  rows: 1 of 1 failed")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_row_str_with_section() -> bool {
+    var t = assay::begin("table")
+    assay::section(&mut t, "rfc vectors")
+    assay::row_str(&mut t, 3, "foobar")
+    assay::check(&mut t, false, "encodes")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: table: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) [rfc vectors, row 3: foobar] encodes: expected true, got false")
+    ln(&mut w, "  rows: 1 of 1 failed")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_long_row_label_is_cut() -> bool {
+    var t = assay::begin("table")
+    assay::row_str(&mut t, 0, "0123456789012345678901234567890123456789012345678901234567890123456789")
+    assay::check(&mut t, false, "c")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("cut")
+    assay::contains_str(&mut m, &out, "[row 0: 012345678901234567890123456789012345678901234567...] c:", "label cut to 48 bytes")
+    return assay::end(&m)
+}
+
+fn test_rows_end_removes_the_tag() -> bool {
+    var t = assay::begin("table")
+    assay::row(&mut t, 0)
+    assay::check(&mut t, true, "cell")
+    assay::rows_end(&mut t)
+    assay::check(&mut t, false, "after")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: table: FAILED (1 of 2 checks failed)")
+    ln(&mut w, "  1) after: expected true, got false")
+    ln(&mut w, "  rows: 0 of 1 failed")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_section_ends_the_row() -> bool {
+    var t = assay::begin("table")
+    assay::row(&mut t, 5)
+    assay::section(&mut t, "later")
+    assay::check(&mut t, false, "x")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("section ends row")
+    assay::contains_str(&mut m, &out, "  1) [later] x:", "no row tag")
+    assay::eq_i64(&mut m, t.rows_failed, 0, "the failure is not the row's")
+    return assay::end(&m)
+}
+
+fn test_row_summary_of_a_broken_table() -> bool {
+    var t = assay::begin("big table")
+    for i in 0..1469 {
+        assay::row(&mut t, i as i64)
+        assay::check(&mut t, i % 40 != 0, "cell")
+    }
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: big table: FAILED (37 of 1469 checks failed)")
+    ln(&mut w, "  1) [row 0] cell: expected true, got false")
+    ln(&mut w, "  2) [row 40] cell: expected true, got false")
+    ln(&mut w, "  3) [row 80] cell: expected true, got false")
+    ln(&mut w, "  4) [row 120] cell: expected true, got false")
+    ln(&mut w, "  5) [row 160] cell: expected true, got false")
+    ln(&mut w, "  ... 32 more failures not shown (limit 5)")
+    ln(&mut w, "  rows: 37 of 1469 failed, first 5 failures shown")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_note_is_silent_while_passing() -> bool {
+    var t = assay::begin("quiet")
+    assay::note(&mut t, "context nobody needs")
+    assay::check(&mut t, true, "x")
+    return report_is(&t, "assay: quiet: ok (1 check)\n")
+}
+
+fn test_note_is_printed_under_the_next_failure() -> bool {
+    var t = assay::begin("noted")
+    assay::note(&mut t, "after the second insert")
+    assay::note_i64(&mut t, "size", 12)
+    assay::check(&mut t, false, "balanced")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: noted: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) balanced: expected true, got false")
+    ln(&mut w, "       note: after the second insert")
+    ln(&mut w, "       note: size = 12")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_note_is_printed_once() -> bool {
+    var t = assay::begin("noted")
+    assay::note(&mut t, "once")
+    assay::check(&mut t, false, "a")
+    assay::check(&mut t, false, "b")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: noted: FAILED (2 of 2 checks failed)")
+    ln(&mut w, "  1) a: expected true, got false")
+    ln(&mut w, "       note: once")
+    ln(&mut w, "  2) b: expected true, got false")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_note_after_the_last_failure_ends_the_report() -> bool {
+    var t = assay::begin("noted")
+    assay::check(&mut t, false, "a")
+    assay::note(&mut t, "state at the end")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: noted: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) a: expected true, got false")
+    ln(&mut w, "  notes:")
+    ln(&mut w, "       note: state at the end")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_row_discards_unused_notes() -> bool {
+    var t = assay::begin("table")
+    assay::row(&mut t, 0)
+    assay::note(&mut t, "about row 0")
+    assay::check(&mut t, true, "cell")
+    assay::row(&mut t, 1)
+    assay::note(&mut t, "about row 1")
+    assay::check(&mut t, false, "cell")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: table: FAILED (1 of 2 checks failed)")
+    ln(&mut w, "  1) [row 1] cell: expected true, got false")
+    ln(&mut w, "       note: about row 1")
+    ln(&mut w, "  rows: 1 of 2 failed")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_section_discards_unused_notes() -> bool {
+    var t = assay::begin("parts")
+    assay::note(&mut t, "stale")
+    assay::section(&mut t, "next")
+    assay::check(&mut t, false, "x")
+    return report_is(&t, "assay: parts: FAILED (1 of 1 check failed)\n  1) [next] x: expected true, got false\n")
+}
+
+fn test_note_values() -> bool {
+    var t = assay::begin("noted")
+    assay::note_bytes(&mut t, "input", &b("a\nb"))
+    assay::note_f64(&mut t, "ratio", 0.25)
+    assay::note_i64(&mut t, "least", i64_min())
+    assay::check(&mut t, false, "x")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: noted: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) x: expected true, got false")
+    ln(&mut w, "       note: input = \"a\\nb\"")
+    ln(&mut w, "       note: ratio = 0.25")
+    ln(&mut w, "       note: least = -9223372036854775808")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_note_bytes_cuts_long_values() -> bool {
+    var t = assay::begin("noted")
+    var long: bytes = seq_new()
+    for i in 0..500 {
+        push(long, 'z')
+    }
+    assay::note_bytes(&mut t, "blob", &long)
+    assay::check(&mut t, false, "x")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("cut")
+    assay::contains_str(&mut m, &out, "zzz\"... (500 bytes)\n", "length given")
+    assay::lt_i32(&mut m, len(out), 400, "cut to 200 bytes")
+    return assay::end(&m)
+}
+
+fn test_too_many_notes_are_dropped_and_counted() -> bool {
+    var t = assay::begin("chatty")
+    for i in 0..1000 {
+        assay::note(&mut t, "a line of context that is about fifty bytes long..")
+    }
+    assay::check(&mut t, false, "x")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("bounded notes")
+    assay::lt_i32(&mut m, len(out), 6000, "report size")
+    assay::gt_i32(&mut m, t.notes_dropped, 900, "dropped")
+    assay::contains_str(&mut m, &out, " notes dropped (too many)\n", "says so")
+    return assay::end(&m)
+}
+
+fn test_notes_shown_by_a_hidden_failure_are_not_lost() -> bool {
+    var t = assay::begin("noted")
+    assay::set_limit(&mut t, 1)
+    assay::check(&mut t, false, "a")
+    assay::note(&mut t, "late")
+    assay::check(&mut t, false, "b")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: noted: FAILED (2 of 2 checks failed)")
+    ln(&mut w, "  1) a: expected true, got false")
+    ln(&mut w, "  ... 1 more failure not shown (limit 1)")
+    ln(&mut w, "  notes:")
+    ln(&mut w, "       note: late")
+    return report_is_bytes(&t, &w)
+}
+
+// ---------------------------------------------------------------------------
+// Booleans and integers
+// ---------------------------------------------------------------------------
+
+fn test_check_and_is_false_pass() -> bool {
+    var t = assay::begin("plain")
+    let a = assay::check(&mut t, true, "a")
+    let c = assay::is_false(&mut t, false, "c")
+    return a && c && assay::end(&t)
+}
+
+fn test_eq_bool_report() -> bool {
+    var t = assay::begin("flags")
+    assay::eq_bool(&mut t, true, true, "same")
+    assay::eq_bool(&mut t, false, true, "verbose")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: flags: FAILED (1 of 2 checks failed)")
+    ln(&mut w, "  1) verbose: bool values differ")
+    ln(&mut w, "       got:  false")
+    ln(&mut w, "       want: true")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_i64_report_shows_difference() -> bool {
+    var t = assay::begin("sums")
+    assay::eq_i64(&mut t, 41, 42, "total")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: sums: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) total: i64 values differ")
+    ln(&mut w, "       got:  41")
+    ln(&mut w, "       want: 42")
+    ln(&mut w, "       diff: -1 (got - want)")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_i64_positive_difference_has_a_sign() -> bool {
+    var t = assay::begin("sums")
+    assay::eq_i64(&mut t, 1000, -24, "total")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: sums: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) total: i64 values differ")
+    ln(&mut w, "       got:  1000")
+    ln(&mut w, "       want: -24")
+    ln(&mut w, "       diff: +1024 (got - want)")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_i64_extremes_omit_an_overflowing_difference() -> bool {
+    var t = assay::begin("extremes")
+    assay::eq_i64(&mut t, i64_min(), i64_max(), "ends")
+    assay::eq_i64(&mut t, i64_max(), -1, "top")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: extremes: FAILED (2 of 2 checks failed)")
+    ln(&mut w, "  1) ends: i64 values differ")
+    ln(&mut w, "       got:  -9223372036854775808")
+    ln(&mut w, "       want: 9223372036854775807")
+    ln(&mut w, "  2) top: i64 values differ")
+    ln(&mut w, "       got:  9223372036854775807")
+    ln(&mut w, "       want: -1")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_i64_extreme_difference_that_fits() -> bool {
+    var t = assay::begin("extremes")
+    assay::eq_i64(&mut t, i64_max(), 0, "top")
+    assay::eq_i64(&mut t, i64_min(), -1, "bottom")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("differences")
+    assay::contains_str(&mut m, &out, "diff: +9223372036854775807 (got - want)", "max - 0")
+    assay::contains_str(&mut m, &out, "diff: -9223372036854775807 (got - want)", "min - -1")
+    return assay::end(&m)
+}
+
+fn test_eq_i64_passes_on_equal_extremes() -> bool {
+    var t = assay::begin("extremes")
+    assay::eq_i64(&mut t, i64_min(), i64_min(), "min")
+    assay::eq_i64(&mut t, i64_max(), i64_max(), "max")
+    assay::eq_i64(&mut t, 0, 0, "zero")
+    return assay::end(&t)
+}
+
+fn test_eq_i32_report_names_the_type() -> bool {
+    var t = assay::begin("lengths")
+    assay::eq_i32(&mut t, 3, 5, "len")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: lengths: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) len: i32 values differ")
+    ln(&mut w, "       got:  3")
+    ln(&mut w, "       want: 5")
+    ln(&mut w, "       diff: -2 (got - want)")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_i32_extremes() -> bool {
+    var t = assay::begin("lengths")
+    assay::eq_i32(&mut t, -2147483647 - 1, 2147483647, "ends")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("i32 extremes")
+    assay::contains_str(&mut m, &out, "diff: -4294967295 (got - want)", "difference computed in i64")
+    return assay::end(&m)
+}
+
+fn test_ne_i64() -> bool {
+    var t = assay::begin("ids")
+    let a = assay::ne_i64(&mut t, 1, 2, "fresh id")
+    let c = assay::ne_i64(&mut t, 7, 7, "second id")
+    return a && !c && report_is(&t, "assay: ids: FAILED (1 of 2 checks failed)\n  1) second id: expected an i64 other than 7\n")
+}
+
+fn test_ne_i32() -> bool {
+    var t = assay::begin("ids")
+    let a = assay::ne_i32(&mut t, 1, 2, "fresh id")
+    let c = assay::ne_i32(&mut t, -7, -7, "second id")
+    return a && !c && report_is(&t, "assay: ids: FAILED (1 of 2 checks failed)\n  1) second id: expected an i32 other than -7\n")
+}
+
+fn test_ordering_i64_pass() -> bool {
+    var t = assay::begin("order")
+    assay::lt_i64(&mut t, 1, 2, "lt")
+    assay::le_i64(&mut t, 2, 2, "le")
+    assay::gt_i64(&mut t, 3, 2, "gt")
+    assay::ge_i64(&mut t, 2, 2, "ge")
+    assay::lt_i64(&mut t, i64_min(), i64_max(), "lt extremes")
+    return assay::end(&t)
+}
+
+fn test_ordering_i64_boundaries_fail() -> bool {
+    var t = assay::begin("order")
+    let a = assay::lt_i64(&mut t, 2, 2, "lt")
+    let c = assay::le_i64(&mut t, 3, 2, "le")
+    let d = assay::gt_i64(&mut t, 2, 2, "gt")
+    let e = assay::ge_i64(&mut t, 1, 2, "ge")
+    return !a && !c && !d && !e && t.failed == 4
+}
+
+fn test_lt_i64_report() -> bool {
+    var t = assay::begin("order")
+    assay::lt_i64(&mut t, 7, 5, "elapsed")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: order: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) elapsed: expected got < bound")
+    ln(&mut w, "       got:   7")
+    ln(&mut w, "       bound: 5")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_ordering_reports_name_the_operator() -> bool {
+    var t = assay::begin("order")
+    assay::le_i64(&mut t, 3, 2, "a")
+    assay::gt_i64(&mut t, 2, 2, "c")
+    assay::ge_i32(&mut t, 1, 2, "d")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("operators")
+    assay::contains_str(&mut m, &out, "a: expected got <= bound\n", "le")
+    assay::contains_str(&mut m, &out, "c: expected got > bound\n", "gt")
+    assay::contains_str(&mut m, &out, "d: expected got >= bound\n", "ge")
+    return assay::end(&m)
+}
+
+fn test_ordering_i32() -> bool {
+    var t = assay::begin("order")
+    let a = assay::lt_i32(&mut t, 1, 2, "lt") && assay::le_i32(&mut t, 2, 2, "le")
+    let c = assay::gt_i32(&mut t, 3, 2, "gt") && assay::ge_i32(&mut t, 2, 2, "ge")
+    let d = assay::lt_i32(&mut t, 2, 2, "lt") || assay::le_i32(&mut t, 3, 2, "le")
+    let e = assay::gt_i32(&mut t, 2, 2, "gt") || assay::ge_i32(&mut t, 1, 2, "ge")
+    return a && c && !d && !e && t.checks == 8 && t.failed == 4
+}
+
+fn test_in_range_i64() -> bool {
+    var t = assay::begin("range")
+    let a = assay::in_range_i64(&mut t, 5, 5, 9, "low end")
+    let c = assay::in_range_i64(&mut t, 9, 5, 9, "high end")
+    let d = assay::in_range_i64(&mut t, 4, 5, 9, "below")
+    let e = assay::in_range_i64(&mut t, 10, 5, 9, "above")
+    return a && c && !d && !e
+}
+
+fn test_in_range_i64_report() -> bool {
+    var t = assay::begin("range")
+    assay::in_range_i64(&mut t, 10, -5, 9, "month")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: range: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) month: value out of range")
+    ln(&mut w, "       got:  10")
+    ln(&mut w, "       low:  -5")
+    ln(&mut w, "       high: 9")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_in_range_i32() -> bool {
+    var t = assay::begin("range")
+    let a = assay::in_range_i32(&mut t, 0, 0, 0, "single")
+    let c = assay::in_range_i32(&mut t, 1, 0, 0, "outside")
+    let d = assay::in_range_i32(&mut t, 3, 5, 1, "empty range")
+    return a && !c && !d
+}
+
+fn test_eq_u8_report() -> bool {
+    var t = assay::begin("bytes")
+    assay::eq_u8(&mut t, 'a', 'a', "same")
+    assay::eq_u8(&mut t, 'a', '\n', "separator")
+    assay::eq_u8(&mut t, 200, 0, "high")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: bytes: FAILED (2 of 3 checks failed)")
+    ln(&mut w, "  1) separator: u8 values differ")
+    ln(&mut w, "       got:  97 \"a\"")
+    ln(&mut w, "       want: 10 \"\\n\"")
+    ln(&mut w, "  2) high: u8 values differ")
+    ln(&mut w, "       got:  200 \"\\xC8\"")
+    ln(&mut w, "       want: 0 \"\\0\"")
+    return report_is_bytes(&t, &w)
+}
+
+// ---------------------------------------------------------------------------
+// Floats
+// ---------------------------------------------------------------------------
+
+fn test_eq_f64_pass() -> bool {
+    var t = assay::begin("floats")
+    assay::eq_f64(&mut t, 1.5, 1.5, "same")
+    assay::eq_f64(&mut t, 0.0, -0.0, "zeros")
+    assay::eq_f64(&mut t, nan(), nan(), "nans")
+    assay::eq_f64(&mut t, inf(), inf(), "infinities")
+    return assay::end(&t)
+}
+
+fn test_eq_f64_report_shows_the_error() -> bool {
+    var t = assay::begin("floats")
+    assay::eq_f64(&mut t, 0.1 + 0.2, 0.3, "sum")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: floats: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) sum: f64 values differ")
+    ln(&mut w, "       got:  0.30000000000000004")
+    ln(&mut w, "       want: 0.3")
+    ln(&mut w, "       error: 5.551115123125783e-17 absolute, 1.850371707708594e-16 relative; allowed 0.0")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_f64_nan_against_number() -> bool {
+    var t = assay::begin("floats")
+    let a = assay::eq_f64(&mut t, nan(), 1.0, "nan got")
+    let c = assay::eq_f64(&mut t, 1.0, nan(), "nan want")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: floats: FAILED (2 of 2 checks failed)")
+    ln(&mut w, "  1) nan got: f64 values differ")
+    ln(&mut w, "       got:  nan")
+    ln(&mut w, "       want: 1.0")
+    ln(&mut w, "  2) nan want: f64 values differ")
+    ln(&mut w, "       got:  1.0")
+    ln(&mut w, "       want: nan")
+    return !a && !c && report_is_bytes(&t, &w)
+}
+
+fn test_eq_f64_infinity_against_number() -> bool {
+    var t = assay::begin("floats")
+    assay::eq_f64(&mut t, inf(), 1.0, "overflowed")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: floats: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) overflowed: f64 values differ")
+    ln(&mut w, "       got:  inf")
+    ln(&mut w, "       want: 1.0")
+    ln(&mut w, "       error: inf absolute; allowed 0.0")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_f64_opposite_infinities_differ() -> bool {
+    var t = assay::begin("floats")
+    return !assay::eq_f64(&mut t, inf(), -inf(), "signs")
+}
+
+fn test_near_f64_within_tolerance() -> bool {
+    var t = assay::begin("floats")
+    assay::near_f64(&mut t, 0.1 + 0.2, 0.3, 1.0e-12, "sum")
+    assay::near_f64(&mut t, 10.0, 10.5, 0.5, "at the tolerance")
+    assay::near_f64(&mut t, -10.0, -10.5, 0.5, "negative")
+    assay::near_f64(&mut t, nan(), nan(), 0.0, "nans")
+    assay::near_f64(&mut t, inf(), inf(), 0.0, "infinities")
+    return assay::end(&t)
+}
+
+fn test_near_f64_outside_tolerance_report() -> bool {
+    var t = assay::begin("floats")
+    assay::near_f64(&mut t, 2.5, 2.0, 0.25, "ratio")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: floats: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) ratio: f64 values differ")
+    ln(&mut w, "       got:  2.5")
+    ln(&mut w, "       want: 2.0")
+    ln(&mut w, "       error: 0.5 absolute, 0.2 relative; allowed 0.25")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_near_f64_nan_never_near_a_number() -> bool {
+    var t = assay::begin("floats")
+    let a = assay::near_f64(&mut t, nan(), 0.0, 1.0e300, "nan")
+    let c = assay::near_f64(&mut t, inf(), 1.0e300, 1.0e300, "inf")
+    return !a && !c
+}
+
+fn test_near_f64_bad_tolerance_is_zero() -> bool {
+    var t = assay::begin("floats")
+    let a = assay::near_f64(&mut t, 1.0, 1.0, -1.0, "equal, negative tolerance")
+    let c = assay::near_f64(&mut t, 1.0, 1.5, -1.0, "negative tolerance")
+    let d = assay::near_f64(&mut t, 1.0, 1.5, nan(), "nan tolerance")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("tolerance")
+    assay::check(&mut m, a && !c && !d, "verdicts")
+    assay::contains_str(&mut m, &out, "; allowed 0.0\n", "reported as zero")
+    return assay::end(&m)
+}
+
+fn test_close_f64_relative() -> bool {
+    var t = assay::begin("floats")
+    let a = assay::close_f64(&mut t, 1000001.0, 1000000.0, 1.0e-5, 0.0, "one part in a million")
+    let c = assay::close_f64(&mut t, 1000100.0, 1000000.0, 1.0e-5, 0.0, "one part in ten thousand")
+    let d = assay::close_f64(&mut t, -1000001.0, -1000000.0, 1.0e-5, 0.0, "negative")
+    return a && !c && d
+}
+
+fn test_close_f64_absolute_floor_near_zero() -> bool {
+    var t = assay::begin("floats")
+    let a = assay::close_f64(&mut t, 1.0e-12, 0.0, 1.0e-9, 1.0e-9, "tiny against zero")
+    let c = assay::close_f64(&mut t, 1.0e-12, 0.0, 1.0e-9, 0.0, "relative alone fails at zero")
+    return a && !c
+}
+
+fn test_close_f64_report_shows_the_bound_that_applied() -> bool {
+    var t = assay::begin("floats")
+    assay::close_f64(&mut t, 110.0, 100.0, 0.01, 0.5, "estimate")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: floats: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) estimate: f64 values differ")
+    ln(&mut w, "       got:  110.0")
+    ln(&mut w, "       want: 100.0")
+    ln(&mut w, "       error: 10.0 absolute, 0.09090909090909091 relative; allowed 1.1")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_close_f64_special_values() -> bool {
+    var t = assay::begin("floats")
+    let a = assay::close_f64(&mut t, nan(), nan(), 0.0, 0.0, "nans")
+    let c = assay::close_f64(&mut t, inf(), inf(), 0.0, 0.0, "infinities")
+    let d = assay::close_f64(&mut t, nan(), 1.0, 1.0, 1.0, "nan against number")
+    let e = assay::close_f64(&mut t, 1.0, 2.0, nan(), -3.0, "bad tolerances")
+    return a && c && !d && !e
+}
+
+fn test_ordering_f64() -> bool {
+    var t = assay::begin("floats")
+    let a = assay::lt_f64(&mut t, 1.0, 2.0, "lt") && assay::le_f64(&mut t, 2.0, 2.0, "le")
+    let c = assay::gt_f64(&mut t, 3.0, 2.0, "gt") && assay::ge_f64(&mut t, 2.0, 2.0, "ge")
+    let d = assay::lt_f64(&mut t, 2.0, 2.0, "lt") || assay::le_f64(&mut t, 3.0, 2.0, "le")
+    let e = assay::gt_f64(&mut t, 2.0, 2.0, "gt") || assay::ge_f64(&mut t, 1.0, 2.0, "ge")
+    return a && c && !d && !e && t.failed == 4
+}
+
+fn test_ordering_f64_nan_fails() -> bool {
+    var t = assay::begin("floats")
+    let a = assay::lt_f64(&mut t, nan(), 1.0, "a")
+    let c = assay::ge_f64(&mut t, nan(), 1.0, "c")
+    let d = assay::le_f64(&mut t, 1.0, nan(), "d")
+    let e = assay::gt_f64(&mut t, 1.0, nan(), "e")
+    return !a && !c && !d && !e
+}
+
+fn test_lt_f64_report() -> bool {
+    var t = assay::begin("floats")
+    assay::lt_f64(&mut t, 12.5, 9.0, "chi squared")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: floats: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) chi squared: expected got < bound")
+    ln(&mut w, "       got:   12.5")
+    ln(&mut w, "       bound: 9.0")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_in_range_f64() -> bool {
+    var t = assay::begin("floats")
+    let a = assay::in_range_f64(&mut t, 0.0, 0.0, 1.0, "low end")
+    let c = assay::in_range_f64(&mut t, 1.0, 0.0, 1.0, "high end")
+    let d = assay::in_range_f64(&mut t, 1.5, 0.0, 1.0, "above")
+    let e = assay::in_range_f64(&mut t, nan(), 0.0, 1.0, "nan")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("range")
+    assay::check(&mut m, a && c && !d && !e, "verdicts")
+    assay::contains_str(&mut m, &out, "  1) above: value out of range\n       got:  1.5\n       low:  0.0\n       high: 1.0\n", "report")
+    return assay::end(&m)
+}
+
+// ---------------------------------------------------------------------------
+// Byte strings
+// ---------------------------------------------------------------------------
+
+fn test_eq_bytes_pass() -> bool {
+    var t = assay::begin("bytes")
+    assay::eq_bytes(&mut t, &b("abc"), &b("abc"), "same")
+    assay::eq_bytes(&mut t, &b(""), &b(""), "both empty")
+    assay::eq_str(&mut t, &b("abc"), "abc", "against text")
+    assay::eq_text(&mut t, "abc", "abc", "two texts")
+    let whole = b("xxabcxx")
+    assay::eq_str(&mut t, whole[2:5], "abc", "a slice")
+    return assay::end(&t)
+}
+
+fn test_eq_str_report_points_at_the_difference() -> bool {
+    var t = assay::begin("greeting")
+    assay::eq_str(&mut t, &b("hello wurld"), "hello world", "text")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: greeting: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) text: bytes differ at offset 7: got 11 bytes, want 11 bytes")
+    ln(&mut w, "       got:  \"hello wurld\"")
+    ln(&mut w, "       want: \"hello world\"")
+    ln(&mut w, "                     ^")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_difference_at_offset_zero() -> bool {
+    var t = assay::begin("first")
+    assay::eq_bytes(&mut t, &b("xbc"), &b("abc"), "text")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: first: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) text: bytes differ at offset 0: got 3 bytes, want 3 bytes")
+    ln(&mut w, "       got:  \"xbc\"")
+    ln(&mut w, "       want: \"abc\"")
+    ln(&mut w, "              ^")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_got_is_a_prefix() -> bool {
+    var t = assay::begin("short")
+    assay::eq_str(&mut t, &b("abc"), "abcdef", "text")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: short: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) text: got is a prefix of want: got 3 bytes, want 6 bytes")
+    ln(&mut w, "       got:  \"abc\"")
+    ln(&mut w, "       want: \"abcdef\"")
+    ln(&mut w, "                 ^")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_want_is_a_prefix() -> bool {
+    var t = assay::begin("long")
+    assay::eq_str(&mut t, &b("abcdef"), "abc", "text")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: long: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) text: want is a prefix of got: got 6 bytes, want 3 bytes")
+    ln(&mut w, "       got:  \"abcdef\"")
+    ln(&mut w, "       want: \"abc\"")
+    ln(&mut w, "                 ^")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_empty_against_one_byte() -> bool {
+    var t = assay::begin("empty")
+    assay::eq_str(&mut t, &b(""), "x", "text")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: empty: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) text: got is a prefix of want: got 0 bytes, want 1 byte")
+    ln(&mut w, "       got:  \"\"")
+    ln(&mut w, "       want: \"x\"")
+    ln(&mut w, "              ^")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_escapes_keep_the_caret_aligned() -> bool {
+    var t = assay::begin("escapes")
+    assay::eq_str(&mut t, &b("a\tb\0cX"), "a\tb\0cY", "text")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: escapes: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) text: bytes differ at offset 5: got 6 bytes, want 6 bytes")
+    ln(&mut w, "       got:  \"a\\tb\\0cX\"")
+    ln(&mut w, "       want: \"a\\tb\\0cY\"")
+    ln(&mut w, "                     ^")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_nonprintable_difference() -> bool {
+    var got = b("ab")
+    push(got, 0)
+    var want = b("ab")
+    push(want, 255)
+    var t = assay::begin("binary")
+    assay::eq_bytes(&mut t, &got, &want, "frame")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: binary: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) frame: bytes differ at offset 2: got 3 bytes, want 3 bytes")
+    ln(&mut w, "       got:  \"ab\\0\"")
+    ln(&mut w, "       want: \"ab\\xFF\"")
+    ln(&mut w, "                ^")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_utf8_counts_one_column_per_character() -> bool {
+    var t = assay::begin("accents")
+    assay::eq_str(&mut t, &b("né à Paris"), "né à Pariz", "text")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: accents: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) text: bytes differ at offset 11: got 12 bytes, want 12 bytes")
+    ln(&mut w, "       got:  \"né à Paris\"")
+    ln(&mut w, "       want: \"né à Pariz\"")
+    ln(&mut w, "                       ^")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_difference_inside_a_character() -> bool {
+    // é is C3 A9 and è is C3 A8: the first differing byte is the second
+    // byte of the character, and the caret points at the character.
+    var t = assay::begin("accents")
+    assay::eq_str(&mut t, &b("caf\xc3\xa9"), "caf\xc3\xa8", "text")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: accents: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) text: bytes differ at offset 4: got 5 bytes, want 5 bytes")
+    ln(&mut w, "       got:  \"café\"")
+    ln(&mut w, "       want: \"cafè\"")
+    ln(&mut w, "                 ^")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_caret_when_one_side_is_invalid_utf8() -> bool {
+    // got ends with a whole é; want has C3 followed by "(".
+    var want = b("ab")
+    push(want, 195)
+    push(want, '(')
+    var t = assay::begin("mixed")
+    assay::eq_bytes(&mut t, &b("ab\xc3\xa9"), &want, "text")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: mixed: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) text: bytes differ at offset 3: got 4 bytes, want 4 bytes")
+    ln(&mut w, "       got:  \"abé\"")
+    ln(&mut w, "       want: \"ab\\xC3(\"")
+    ln(&mut w, "                ^")
+    return report_is_bytes(&t, &w)
+}
+
+fn letters(n: i32) -> bytes {
+    var out: bytes = seq_new()
+    for i in 0..n {
+        push(out, (97 + i % 26) as u8)
+    }
+    return out
+}
+
+fn test_eq_bytes_long_input_shows_a_window() -> bool {
+    let got = letters(300)
+    var want = letters(300)
+    want[200] = '#'
+    var t = assay::begin("long")
+    assay::eq_bytes(&mut t, &got, &want, "body")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: long: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) body: bytes differ at offset 200: got 300 bytes, want 300 bytes")
+    ln(&mut w, "       got:  ...\"opqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefgh\"...")
+    ln(&mut w, "       want: ...\"opqrstuvwxyzabcdefghijklmnopqr#tuvwxyzabcdefghijklmnopqrstuvwxyzabcdefgh\"...")
+    ln(&mut w, "                                               ^")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_window_at_the_end_has_no_trailing_ellipsis() -> bool {
+    let got = letters(100)
+    var want = letters(100)
+    want[99] = '#'
+    var t = assay::begin("long")
+    assay::eq_bytes(&mut t, &got, &want, "body")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: long: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) body: bytes differ at offset 99: got 100 bytes, want 100 bytes")
+    ln(&mut w, "       got:  ...\"rstuvwxyzabcdefghijklmnopqrstuv\"")
+    ln(&mut w, "       want: ...\"rstuvwxyzabcdefghijklmnopqrstu#\"")
+    ln(&mut w, "                                               ^")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_window_from_the_start_when_the_difference_is_early() -> bool {
+    let got = letters(100)
+    var want = letters(100)
+    want[36] = '#'
+    var t = assay::begin("long")
+    assay::eq_bytes(&mut t, &got, &want, "body")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("window")
+    assay::contains_str(&mut m, &out, "       got:  \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrst\"...\n", "starts at 0")
+    return assay::end(&m)
+}
+
+fn test_eq_bytes_huge_inputs_stay_bounded() -> bool {
+    var got: bytes = seq_new()
+    var want: bytes = seq_new()
+    for i in 0..2000000 {
+        push(got, 'a')
+        push(want, 'a')
+    }
+    want[1999999] = 'b'
+    var t = assay::begin("huge")
+    assay::eq_bytes(&mut t, &got, &want, "blob")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("huge")
+    assay::contains_str(&mut m, &out, "bytes differ at offset 1999999: got 2000000 bytes, want 2000000 bytes", "summary")
+    assay::lt_i32(&mut m, len(out), 500, "report size")
+    return assay::end(&m)
+}
+
+fn test_eq_text_report() -> bool {
+    var t = assay::begin("names")
+    assay::eq_text(&mut t, "Overflow", "Empty", "kind")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: names: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) kind: bytes differ at offset 0: got 8 bytes, want 5 bytes")
+    ln(&mut w, "       got:  \"Overflow\"")
+    ln(&mut w, "       want: \"Empty\"")
+    ln(&mut w, "              ^")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_multiline_adds_a_line_diff() -> bool {
+    var t = assay::begin("config")
+    assay::eq_str(&mut t, &b("name = x\nport = 81\nlog = off\n"), "name = x\nport = 80\nlog = off\n", "rendered")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: config: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) rendered: bytes differ at offset 17 (line 2, column 9): got 29 bytes, want 29 bytes")
+    ln(&mut w, "       got:  \"name = x\\nport = 81\\nlog = off\\n\"")
+    ln(&mut w, "       want: \"name = x\\nport = 80\\nlog = off\\n\"")
+    ln(&mut w, "                                ^")
+    ln(&mut w, "       line diff (- want, + got):")
+    ln(&mut w, "       @@ want line 1, got line 1 @@")
+    ln(&mut w, "         name = x")
+    ln(&mut w, "       - port = 80")
+    ln(&mut w, "       + port = 81")
+    ln(&mut w, "         log = off")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_single_line_with_final_newline_has_no_line_diff() -> bool {
+    var t = assay::begin("line")
+    assay::eq_str(&mut t, &b("abc\n"), "abd\n", "line")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("one line")
+    assay::lacks_str(&mut m, &out, "line diff", "no diff for one line")
+    assay::contains_str(&mut m, &out, "bytes differ at offset 2: got", "no line and column")
+    return assay::end(&m)
+}
+
+fn test_eq_bytes_multiline_diff_is_cut_to_forty_lines() -> bool {
+    var got: bytes = seq_new()
+    var want: bytes = seq_new()
+    for i in 0..100 {
+        std::append_str(&mut got, "g\n")
+        std::append_str(&mut want, "w\n")
+    }
+    var t = assay::begin("all different")
+    assay::eq_bytes(&mut t, &got, &want, "text")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("cut")
+    assay::contains_str(&mut m, &out, "       ... 161 more diff lines not shown\n", "the rest is counted")
+    assay::lt_i32(&mut m, len(out), 1200, "report size")
+    return assay::end(&m)
+}
+
+fn test_ne_bytes() -> bool {
+    var t = assay::begin("tokens")
+    let a = assay::ne_bytes(&mut t, &b("abc"), &b("abd"), "fresh")
+    let c = assay::ne_bytes(&mut t, &b("abc"), &b("abc"), "second token")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: tokens: FAILED (1 of 2 checks failed)")
+    ln(&mut w, "  1) second token: expected bytes other than")
+    ln(&mut w, "       got:  \"abc\"")
+    return a && !c && report_is_bytes(&t, &w)
+}
+
+fn test_is_empty() -> bool {
+    var t = assay::begin("leftover")
+    let a = assay::is_empty(&mut t, &b(""), "nothing")
+    let c = assay::is_empty(&mut t, &b("x\n"), "unread input")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: leftover: FAILED (1 of 2 checks failed)")
+    ln(&mut w, "  1) unread input: expected no bytes, got 2 bytes")
+    ln(&mut w, "       got:  \"x\\n\"")
+    return a && !c && report_is_bytes(&t, &w)
+}
+
+// ---------------------------------------------------------------------------
+// contains, starts_with, ends_with
+// ---------------------------------------------------------------------------
+
+fn test_contains_pass() -> bool {
+    var t = assay::begin("parts")
+    assay::contains(&mut t, &b("hello world"), &b("lo w"), "middle")
+    assay::contains(&mut t, &b("hello"), &b(""), "empty part")
+    assay::contains(&mut t, &b(""), &b(""), "empty in empty")
+    assay::contains_str(&mut t, &b("hello world"), "world", "end")
+    assay::contains_str(&mut t, &b("hello world"), "hello world", "whole")
+    return assay::end(&t)
+}
+
+fn test_contains_report() -> bool {
+    var t = assay::begin("parts")
+    assay::contains_str(&mut t, &b("usage: tool FILE\n"), "--help", "help text")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: parts: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) help text: bytes do not contain the wanted part")
+    ln(&mut w, "       want: \"--help\"")
+    ln(&mut w, "       in:   \"usage: tool FILE\\n\"")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_contains_bytes_report_cuts_a_long_text() -> bool {
+    var t = assay::begin("parts")
+    let text = letters(100)
+    let r = assay::contains(&mut t, &text, &b("zz"), "pair")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: parts: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) pair: bytes do not contain the wanted part")
+    ln(&mut w, "       want: \"zz\"")
+    ln(&mut w, "       in:   \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrst\"... (100 bytes)")
+    return !r && report_is_bytes(&t, &w)
+}
+
+fn test_contains_part_longer_than_text() -> bool {
+    var t = assay::begin("parts")
+    return !assay::contains_str(&mut t, &b("ab"), "abc", "longer")
+}
+
+fn test_lacks_str() -> bool {
+    var t = assay::begin("secrets")
+    let a = assay::lacks_str(&mut t, &b("user=bob"), "password", "clean")
+    let c = assay::lacks_str(&mut t, &b("user=bob password=x"), "password", "log line")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: secrets: FAILED (1 of 2 checks failed)")
+    ln(&mut w, "  1) log line: bytes contain the unwanted part at offset 9")
+    ln(&mut w, "       part: \"password\"")
+    ln(&mut w, "       in:   \"user=bob password=x\"")
+    return a && !c && report_is_bytes(&t, &w)
+}
+
+fn test_starts_with_pass() -> bool {
+    var t = assay::begin("prefix")
+    assay::starts_with(&mut t, &b("HTTP/1.1 200"), &b("HTTP/"), "bytes")
+    assay::starts_with_str(&mut t, &b("HTTP/1.1 200"), "HTTP/1.1", "text")
+    assay::starts_with_str(&mut t, &b("x"), "", "empty prefix")
+    assay::starts_with(&mut t, &b("x"), &b("x"), "whole")
+    return assay::end(&t)
+}
+
+fn test_starts_with_report() -> bool {
+    var t = assay::begin("prefix")
+    let a = assay::starts_with_str(&mut t, &b("HTTP/1.0 200"), "HTTP/1.1", "status line")
+    let c = assay::starts_with(&mut t, &b("HT"), &b("HTTP"), "short")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: prefix: FAILED (2 of 2 checks failed)")
+    ln(&mut w, "  1) status line: bytes do not start with the wanted prefix")
+    ln(&mut w, "       want: \"HTTP/1.1\"")
+    ln(&mut w, "       in:   \"HTTP/1.0 200\"")
+    ln(&mut w, "  2) short: bytes do not start with the wanted prefix")
+    ln(&mut w, "       want: \"HTTP\"")
+    ln(&mut w, "       in:   \"HT\"")
+    return !a && !c && report_is_bytes(&t, &w)
+}
+
+fn test_ends_with_pass() -> bool {
+    var t = assay::begin("suffix")
+    assay::ends_with(&mut t, &b("file.tar.gz"), &b(".gz"), "bytes")
+    assay::ends_with_str(&mut t, &b("file.tar.gz"), ".tar.gz", "text")
+    assay::ends_with_str(&mut t, &b("x"), "", "empty suffix")
+    assay::ends_with_str(&mut t, &b(""), "", "empty both")
+    return assay::end(&t)
+}
+
+fn test_ends_with_report_shows_the_end() -> bool {
+    var t = assay::begin("suffix")
+    let text = letters(100)
+    let a = assay::ends_with_str(&mut t, &text, "\n", "final newline")
+    let c = assay::ends_with(&mut t, &b("gz"), &b(".gz"), "short")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: suffix: FAILED (2 of 2 checks failed)")
+    ln(&mut w, "  1) final newline: bytes do not end with the wanted suffix")
+    ln(&mut w, "       want: \"\\n\"")
+    ln(&mut w, "       in:   ...\"cdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv\" (100 bytes)")
+    ln(&mut w, "  2) short: bytes do not end with the wanted suffix")
+    ln(&mut w, "       want: \".gz\"")
+    ln(&mut w, "       in:   \"gz\"")
+    return !a && !c && report_is_bytes(&t, &w)
+}
+
+// ---------------------------------------------------------------------------
+// diff_lines
+// ---------------------------------------------------------------------------
+
+fn test_diff_of_equal_texts_is_empty() -> bool {
+    var w: bytes = seq_new()
+    return diff_is("a\nb\n", "a\nb\n", 0, &w) && diff_is("", "", 0, &w)
+}
+
+fn test_diff_one_changed_line() -> bool {
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "  a")
+    ln(&mut w, "- b")
+    ln(&mut w, "+ B")
+    ln(&mut w, "  c")
+    return diff_is("a\nb\nc\n", "a\nB\nc\n", 2, &w)
+}
+
+fn test_diff_inserted_line() -> bool {
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "  a")
+    ln(&mut w, "+ new")
+    ln(&mut w, "  b")
+    return diff_is("a\nb\n", "a\nnew\nb\n", 1, &w)
+}
+
+fn test_diff_deleted_line() -> bool {
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "  a")
+    ln(&mut w, "- old")
+    ln(&mut w, "  b")
+    return diff_is("a\nold\nb\n", "a\nb\n", 1, &w)
+}
+
+fn test_diff_against_empty_text() -> bool {
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "+ a")
+    ln(&mut w, "+ b")
+    var v: bytes = seq_new()
+    ln(&mut v, "@@ want line 1, got line 1 @@")
+    ln(&mut v, "- a")
+    ln(&mut v, "- b")
+    return diff_is("", "a\nb\n", 2, &w) && diff_is("a\nb\n", "", 2, &v)
+}
+
+fn test_diff_shows_three_lines_of_context() -> bool {
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 3, got line 3 @@")
+    ln(&mut w, "  3")
+    ln(&mut w, "  4")
+    ln(&mut w, "  5")
+    ln(&mut w, "- 6")
+    ln(&mut w, "+ six")
+    ln(&mut w, "  7")
+    ln(&mut w, "  8")
+    ln(&mut w, "  9")
+    return diff_is("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n", "1\n2\n3\n4\n5\nsix\n7\n8\n9\n10\n11\n", 2, &w)
+}
+
+fn numbered(n: i32) -> bytes {
+    var out: bytes = seq_new()
+    for i in 0..n {
+        std::append_str(&mut out, "line ")
+        std::append_i64_decimal(&mut out, (i + 1) as i64)
+        push(out, '\n')
+    }
+    return out
+}
+
+// `numbered(n)` with line `at` (1-based) replaced by `text`.
+fn numbered_with(n: i32, at: i32, text: &str, at2: i32, text2: &str) -> bytes {
+    var out: bytes = seq_new()
+    for i in 0..n {
+        if i + 1 == at {
+            std::append_str(&mut out, text)
+        } else if i + 1 == at2 {
+            std::append_str(&mut out, text2)
+        } else {
+            std::append_str(&mut out, "line ")
+            std::append_i64_decimal(&mut out, (i + 1) as i64)
+        }
+        push(out, '\n')
+    }
+    return out
+}
+
+fn test_diff_distant_changes_make_two_hunks() -> bool {
+    let want = numbered(30)
+    let got = numbered_with(30, 5, "FIVE", 25, "TWENTY-FIVE")
+    var out: bytes = seq_new()
+    let n = assay::diff_lines(&want, &got, &mut out)
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 2, got line 2 @@")
+    ln(&mut w, "  line 2")
+    ln(&mut w, "  line 3")
+    ln(&mut w, "  line 4")
+    ln(&mut w, "- line 5")
+    ln(&mut w, "+ FIVE")
+    ln(&mut w, "  line 6")
+    ln(&mut w, "  line 7")
+    ln(&mut w, "  line 8")
+    ln(&mut w, "@@ want line 22, got line 22 @@")
+    ln(&mut w, "  line 22")
+    ln(&mut w, "  line 23")
+    ln(&mut w, "  line 24")
+    ln(&mut w, "- line 25")
+    ln(&mut w, "+ TWENTY-FIVE")
+    ln(&mut w, "  line 26")
+    ln(&mut w, "  line 27")
+    ln(&mut w, "  line 28")
+    var m = assay::begin("two hunks")
+    assay::eq_i32(&mut m, n, 4, "changed lines")
+    assay::eq_bytes(&mut m, &out, &w, "diff")
+    return assay::end(&m)
+}
+
+fn test_diff_near_changes_share_a_hunk() -> bool {
+    let want = numbered(20)
+    let got = numbered_with(20, 5, "FIVE", 11, "ELEVEN")
+    var out: bytes = seq_new()
+    let n = assay::diff_lines(&want, &got, &mut out)
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 2, got line 2 @@")
+    ln(&mut w, "  line 2")
+    ln(&mut w, "  line 3")
+    ln(&mut w, "  line 4")
+    ln(&mut w, "- line 5")
+    ln(&mut w, "+ FIVE")
+    ln(&mut w, "  line 6")
+    ln(&mut w, "  line 7")
+    ln(&mut w, "  line 8")
+    ln(&mut w, "  line 9")
+    ln(&mut w, "  line 10")
+    ln(&mut w, "- line 11")
+    ln(&mut w, "+ ELEVEN")
+    ln(&mut w, "  line 12")
+    ln(&mut w, "  line 13")
+    ln(&mut w, "  line 14")
+    var m = assay::begin("one hunk")
+    assay::eq_i32(&mut m, n, 4, "changed lines")
+    assay::eq_bytes(&mut m, &out, &w, "diff")
+    return assay::end(&m)
+}
+
+fn test_diff_line_numbers_follow_insertions() -> bool {
+    // Three lines are inserted at the top of got, so a later change is at
+    // want line 20 and got line 23.
+    let want = numbered(30)
+    var got = b("x\ny\nz\n")
+    std::append_bytes(&mut got, &numbered_with(30, 20, "TWENTY", 0, ""))
+    var out: bytes = seq_new()
+    let n = assay::diff_lines(&want, &got, &mut out)
+    var m = assay::begin("numbers")
+    assay::eq_i32(&mut m, n, 5, "changed lines")
+    assay::starts_with_str(&mut m, &out, "@@ want line 1, got line 1 @@\n+ x\n+ y\n+ z\n  line 1\n  line 2\n  line 3\n@@ want line 17, got line 20 @@\n", "first hunk and second heading")
+    return assay::end(&m)
+}
+
+fn test_diff_missing_final_newline() -> bool {
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "  a")
+    ln(&mut w, "- b")
+    ln(&mut w, "+ b")
+    ln(&mut w, "\\ no newline at end")
+    return diff_is("a\nb\n", "a\nb", 2, &w)
+}
+
+fn test_diff_added_final_newline() -> bool {
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "- only")
+    ln(&mut w, "\\ no newline at end")
+    ln(&mut w, "+ only")
+    return diff_is("only", "only\n", 2, &w)
+}
+
+fn test_diff_context_line_without_newline() -> bool {
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "- a")
+    ln(&mut w, "+ A")
+    ln(&mut w, "  b")
+    ln(&mut w, "\\ no newline at end")
+    return diff_is("a\nb", "A\nb", 2, &w)
+}
+
+fn test_diff_escapes_lines() -> bool {
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "- a\\tb")
+    ln(&mut w, "+ a\\rb\\x01")
+    return diff_is("a\tb\n", "a\rb\x01\n", 2, &w)
+}
+
+fn test_diff_crlf_is_visible() -> bool {
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "- a")
+    ln(&mut w, "+ a\\r")
+    ln(&mut w, "  b")
+    return diff_is("a\nb\n", "a\r\nb\n", 2, &w)
+}
+
+fn test_diff_blank_lines_count() -> bool {
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "  a")
+    ln(&mut w, "+ ")
+    ln(&mut w, "  b")
+    return diff_is("a\nb\n", "a\n\nb\n", 1, &w)
+}
+
+fn test_diff_cuts_long_lines() -> bool {
+    var want = letters(300)
+    push(want, '\n')
+    var got = letters(300)
+    got[299] = '#'
+    push(got, '\n')
+    var out: bytes = seq_new()
+    let n = assay::diff_lines(&want, &got, &mut out)
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "- abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnop...")
+    ln(&mut w, "+ abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnop...")
+    var m = assay::begin("long lines")
+    assay::eq_i32(&mut m, n, 2, "changed lines")
+    assay::eq_bytes(&mut m, &out, &w, "diff")
+    return assay::end(&m)
+}
+
+fn test_diff_is_minimal_for_a_moved_block() -> bool {
+    // Moving one line costs one deletion and one insertion, not more.
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "- x")
+    ln(&mut w, "  a")
+    ln(&mut w, "  b")
+    ln(&mut w, "  c")
+    ln(&mut w, "+ x")
+    return diff_is("x\na\nb\nc\n", "a\nb\nc\nx\n", 2, &w)
+}
+
+fn test_diff_repeated_lines() -> bool {
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "  a")
+    ln(&mut w, "  a")
+    ln(&mut w, "  a")
+    ln(&mut w, "- a")
+    return diff_is("a\na\na\na\n", "a\na\na\n", 1, &w)
+}
+
+fn test_diff_everything_changed() -> bool {
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "- a")
+    ln(&mut w, "- b")
+    ln(&mut w, "+ c")
+    ln(&mut w, "+ d")
+    return diff_is("a\nb\n", "c\nd\n", 4, &w)
+}
+
+fn test_diff_output_is_capped_at_200_lines() -> bool {
+    var want: bytes = seq_new()
+    var got: bytes = seq_new()
+    for i in 0..300 {
+        std::append_str(&mut want, "w\n")
+        std::append_str(&mut got, "g\n")
+    }
+    var out: bytes = seq_new()
+    let n = assay::diff_lines(&want, &got, &mut out)
+    var lines = 0
+    for c in out {
+        if c == '\n' {
+            lines = lines + 1
+        }
+    }
+    var m = assay::begin("cap")
+    assay::eq_i32(&mut m, n, 600, "changed lines")
+    assay::eq_i32(&mut m, lines, 201, "200 lines and the summary")
+    assay::ends_with_str(&mut m, &out, "... 401 more diff lines not shown\n", "summary")
+    return assay::end(&m)
+}
+
+fn test_diff_large_similar_inputs() -> bool {
+    // 20000 lines with three scattered changes: the search is short
+    // because the common prefix and suffix are stripped and D is small.
+    let want = numbered(20000)
+    let got = numbered_with(20000, 7000, "changed", 13000, "also changed")
+    var out: bytes = seq_new()
+    let n = assay::diff_lines(&want, &got, &mut out)
+    var m = assay::begin("large")
+    assay::eq_i32(&mut m, n, 4, "changed lines")
+    assay::contains_str(&mut m, &out, "@@ want line 6997, got line 6997 @@\n", "first hunk")
+    assay::contains_str(&mut m, &out, "- line 13000\n+ also changed\n", "second change")
+    return assay::end(&m)
+}
+
+fn test_diff_too_different_falls_back() -> bool {
+    // 1200 lines against 1200 other lines needs 2400 edits, over the
+    // limit of 1000: the whole middle is replaced, and the diff says so.
+    var want = b("same first line\n")
+    var got = b("same first line\n")
+    for i in 0..1200 {
+        std::append_str(&mut want, "w")
+        std::append_i64_decimal(&mut want, i as i64)
+        push(want, '\n')
+        std::append_str(&mut got, "g")
+        std::append_i64_decimal(&mut got, i as i64)
+        push(got, '\n')
+    }
+    std::append_str(&mut want, "same last line\n")
+    std::append_str(&mut got, "same last line\n")
+    var out: bytes = seq_new()
+    let n = assay::diff_lines(&want, &got, &mut out)
+    var m = assay::begin("fallback")
+    assay::eq_i32(&mut m, n, 2400, "changed lines")
+    assay::starts_with_str(&mut m, &out, "(the texts differ too much for a minimal diff)\n@@ want line 1, got line 1 @@\n  same first line\n- w0\n- w1\n", "says so, then the hunk")
+    return assay::end(&m)
+}
+
+fn test_diff_hash_collision_free_on_similar_lines() -> bool {
+    // Lines that differ in one byte must not be taken as equal.
+    var w: bytes = seq_new()
+    ln(&mut w, "@@ want line 1, got line 1 @@")
+    ln(&mut w, "- ab")
+    ln(&mut w, "+ ba")
+    return diff_is("ab\n", "ba\n", 2, &w)
+}
+
+// ---------------------------------------------------------------------------
+// Sequences
+// ---------------------------------------------------------------------------
+
+fn test_eq_i64s_pass() -> bool {
+    var t = assay::begin("seqs")
+    let empty: [i64] = seq_new()
+    let also: [i64] = seq_new()
+    assay::eq_i64s(&mut t, &empty, &also, "empty")
+    assay::eq_i64s(&mut t, &i3(1, 2, 3), &i3(1, 2, 3), "three")
+    return assay::end(&t)
+}
+
+fn test_eq_i64s_report_marks_the_element() -> bool {
+    var got: [i64] = seq_new()
+    var want: [i64] = seq_new()
+    for i in 0..10 {
+        push(got, (i * 10) as i64)
+        push(want, (i * 10) as i64)
+    }
+    got[6] = 61
+    var t = assay::begin("seqs")
+    assay::eq_i64s(&mut t, &got, &want, "offsets")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: seqs: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) offsets: i64 sequences differ at index 6: got 10 elements, want 10 elements")
+    ln(&mut w, "       got  [3..10]: 30 40 50 >61< 70 80 90")
+    ln(&mut w, "       want [3..10]: 30 40 50 >60< 70 80 90")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_i64s_first_element_differs() -> bool {
+    var t = assay::begin("seqs")
+    assay::eq_i64s(&mut t, &i3(9, 2, 3), &i3(1, 2, 3), "v")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: seqs: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) v: i64 sequences differ at index 0: got 3 elements, want 3 elements")
+    ln(&mut w, "       got  [0..3]: >9< 2 3")
+    ln(&mut w, "       want [0..3]: >1< 2 3")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_i64s_got_is_shorter() -> bool {
+    var got: [i64] = seq_new()
+    push(got, 1)
+    push(got, 2)
+    var t = assay::begin("seqs")
+    assay::eq_i64s(&mut t, &got, &i3(1, 2, 3), "v")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: seqs: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) v: i64 sequences differ at index 2: got 2 elements, want 3 elements")
+    ln(&mut w, "       got  [0..2]: 1 2 >end<")
+    ln(&mut w, "       want [0..3]: 1 2 >3<")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_i64s_got_is_longer_and_want_is_empty() -> bool {
+    var got: [i64] = seq_new()
+    push(got, 5)
+    let want: [i64] = seq_new()
+    var t = assay::begin("seqs")
+    assay::eq_i64s(&mut t, &got, &want, "v")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: seqs: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) v: i64 sequences differ at index 0: got 1 element, want 0 elements")
+    ln(&mut w, "       got  [0..1]: >5<")
+    ln(&mut w, "       want [0..0]: >end<")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_i32s() -> bool {
+    var got: [i32] = seq_new()
+    var want: [i32] = seq_new()
+    for i in 0..5 {
+        push(got, i)
+        push(want, i)
+    }
+    var t = assay::begin("seqs")
+    let a = assay::eq_i32s(&mut t, &got, &want, "same")
+    got[4] = -4
+    let c = assay::eq_i32s(&mut t, &got, &want, "slots")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: seqs: FAILED (1 of 2 checks failed)")
+    ln(&mut w, "  1) slots: i32 sequences differ at index 4: got 5 elements, want 5 elements")
+    ln(&mut w, "       got  [1..5]: 1 2 3 >-4<")
+    ln(&mut w, "       want [1..5]: 1 2 3 >4<")
+    return a && !c && report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_seq_pass() -> bool {
+    var t = assay::begin("words")
+    let empty: [bytes] = seq_new()
+    let also: [bytes] = seq_new()
+    assay::eq_bytes_seq(&mut t, &empty, &also, "empty")
+    assay::eq_bytes_seq(&mut t, &words("a", "", "c"), &words("a", "", "c"), "three")
+    return assay::end(&t)
+}
+
+fn test_eq_bytes_seq_report() -> bool {
+    var t = assay::begin("words")
+    assay::eq_bytes_seq(&mut t, &words("alpha", "beta", "gamma"), &words("alpha", "bet\n", "gamma"), "fields")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: words: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) fields: sequences of byte strings differ at index 1: got 3 elements, want 3 elements")
+    ln(&mut w, "       both [0]: \"alpha\"")
+    ln(&mut w, "       got  [1]: \"beta\"")
+    ln(&mut w, "       want [1]: \"bet\\n\"")
+    ln(&mut w, "       the elements first differ at offset 3")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_bytes_seq_missing_element() -> bool {
+    var got: [bytes] = seq_new()
+    push(got, b("alpha"))
+    var want: [bytes] = seq_new()
+    push(want, b("alpha"))
+    push(want, b("beta"))
+    var t = assay::begin("words")
+    assay::eq_bytes_seq(&mut t, &got, &want, "fields")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: words: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) fields: sequences of byte strings differ at index 1: got 1 element, want 2 elements")
+    ln(&mut w, "       both [0]: \"alpha\"")
+    ln(&mut w, "       got  [1]: (no element)")
+    ln(&mut w, "       want [1]: \"beta\"")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_eq_str_seq() -> bool {
+    var want: [str] = seq_new()
+    push(want, "GET")
+    push(want, "/index")
+    push(want, "HTTP/1.1")
+    var t = assay::begin("words")
+    let a = assay::eq_str_seq(&mut t, &words("GET", "/index", "HTTP/1.1"), &want, "request line")
+    let c = assay::eq_str_seq(&mut t, &words("GET", "/", "HTTP/1.1"), &want, "other line")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: words: FAILED (1 of 2 checks failed)")
+    ln(&mut w, "  1) other line: sequences of byte strings differ at index 1: got 3 elements, want 3 elements")
+    ln(&mut w, "       both [0]: \"GET\"")
+    ln(&mut w, "       got  [1]: \"/\"")
+    ln(&mut w, "       want [1]: \"/index\"")
+    ln(&mut w, "       the elements first differ at offset 1")
+    return a && !c && report_is_bytes(&t, &w)
+}
+
+// ---------------------------------------------------------------------------
+// Option and Result
+// ---------------------------------------------------------------------------
+
+struct Pair {
+    name: bytes,
+    n: i64,
+}
+
+fn some_pair() -> Option<Pair> {
+    return Option::Some(Pair { name: b("x"), n: 1 })
+}
+
+fn no_pair() -> Option<Pair> {
+    return Option::None
+}
+
+fn parse(text: &str) -> Result<i64, bytes> {
+    match std::parse_i64_decimal(&b(text)) {
+        Some(v) => {
+            return Result::Ok(v)
+        }
+        None => {
+            return Result::Err(b("not a number"))
+        }
+    }
+}
+
+fn test_is_some_and_is_none_any_type() -> bool {
+    var t = assay::begin("options")
+    let a = assay::is_some(&mut t, some_pair(), "owning some")
+    let c = assay::is_none(&mut t, no_pair(), "owning none")
+    let d = assay::is_some(&mut t, std::parse_f64(&b("1.5")), "f64 some")
+    let e = assay::is_none(&mut t, std::parse_f64(&b("x")), "f64 none")
+    return a && c && d && e && assay::end(&t)
+}
+
+fn test_is_some_and_is_none_reports() -> bool {
+    var t = assay::begin("options")
+    let a = assay::is_some(&mut t, no_pair(), "lookup")
+    let c = assay::is_none(&mut t, some_pair(), "removed")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: options: FAILED (2 of 2 checks failed)")
+    ln(&mut w, "  1) lookup: expected Some, got None")
+    ln(&mut w, "  2) removed: expected None, got Some")
+    return !a && !c && report_is_bytes(&t, &w)
+}
+
+fn test_some_i64() -> bool {
+    var t = assay::begin("options")
+    let a = assay::some_i64(&mut t, std::parse_i64_decimal(&b("42")), 42, "parsed")
+    let c = assay::some_i64(&mut t, std::parse_i64_decimal(&b("41")), 42, "wrong value")
+    let d = assay::some_i64(&mut t, std::parse_i64_decimal(&b("x")), 42, "absent")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: options: FAILED (2 of 3 checks failed)")
+    ln(&mut w, "  1) wrong value: i64 values differ")
+    ln(&mut w, "       got:  41")
+    ln(&mut w, "       want: 42")
+    ln(&mut w, "       diff: -1 (got - want)")
+    ln(&mut w, "  2) absent: expected Some(42), got None")
+    return a && !c && !d && report_is_bytes(&t, &w)
+}
+
+fn opt_i32(present: bool, v: i32) -> Option<i32> {
+    if present {
+        return Option::Some(v)
+    }
+    return Option::None
+}
+
+fn opt_bool(present: bool, v: bool) -> Option<bool> {
+    if present {
+        return Option::Some(v)
+    }
+    return Option::None
+}
+
+fn opt_bytes(present: bool, text: &str) -> Option<bytes> {
+    if present {
+        return Option::Some(b(text))
+    }
+    return Option::None
+}
+
+fn test_some_i32() -> bool {
+    var t = assay::begin("options")
+    let a = assay::some_i32(&mut t, opt_i32(true, 7), 7, "found")
+    let c = assay::some_i32(&mut t, opt_i32(true, 8), 7, "wrong")
+    let d = assay::some_i32(&mut t, opt_i32(false, 0), -7, "absent")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("some_i32")
+    assay::check(&mut m, a && !c && !d, "verdicts")
+    assay::eq_i64(&mut m, t.checks, 3, "one check each")
+    assay::contains_str(&mut m, &out, "  1) wrong: i32 values differ\n", "value mismatch")
+    assay::contains_str(&mut m, &out, "  2) absent: expected Some(-7), got None\n", "absent")
+    return assay::end(&m)
+}
+
+fn test_some_bool() -> bool {
+    var t = assay::begin("options")
+    let a = assay::some_bool(&mut t, opt_bool(true, true), true, "found")
+    let c = assay::some_bool(&mut t, opt_bool(true, false), true, "wrong")
+    let d = assay::some_bool(&mut t, opt_bool(false, false), false, "absent")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("some_bool")
+    assay::check(&mut m, a && !c && !d, "verdicts")
+    assay::contains_str(&mut m, &out, "  1) wrong: bool values differ\n", "value mismatch")
+    assay::contains_str(&mut m, &out, "  2) absent: expected Some(false), got None\n", "absent")
+    return assay::end(&m)
+}
+
+fn test_some_f64() -> bool {
+    var t = assay::begin("options")
+    let a = assay::some_f64(&mut t, std::parse_f64(&b("2.5")), 2.5, "parsed")
+    let c = assay::some_f64(&mut t, std::parse_f64(&b("2.5")), 2.0, "wrong")
+    let d = assay::some_f64(&mut t, std::parse_f64(&b("?")), 0.5, "absent")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("some_f64")
+    assay::check(&mut m, a && !c && !d, "verdicts")
+    assay::contains_str(&mut m, &out, "  1) wrong: f64 values differ\n", "value mismatch")
+    assay::contains_str(&mut m, &out, "  2) absent: expected Some(0.5), got None\n", "absent")
+    return assay::end(&m)
+}
+
+fn test_some_str() -> bool {
+    var t = assay::begin("options")
+    let a = assay::some_str(&mut t, opt_bytes(true, "abc"), "abc", "found")
+    let c = assay::some_str(&mut t, opt_bytes(true, "abd"), "abc", "wrong")
+    let d = assay::some_str(&mut t, opt_bytes(false, ""), "a\"c", "absent")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("some_str")
+    assay::check(&mut m, a && !c && !d, "verdicts")
+    assay::contains_str(&mut m, &out, "  1) wrong: bytes differ at offset 2: got 3 bytes, want 3 bytes\n", "value mismatch")
+    assay::contains_str(&mut m, &out, "  2) absent: expected Some(\"a\\\"c\"), got None\n", "absent")
+    return assay::end(&m)
+}
+
+fn test_none_i64_shows_the_value() -> bool {
+    var t = assay::begin("options")
+    let a = assay::none_i64(&mut t, std::parse_i64_decimal(&b("x")), "rejected")
+    let c = assay::none_i64(&mut t, std::parse_i64_decimal(&b("-12")), "accepted")
+    return a && !c && report_is(&t, "assay: options: FAILED (1 of 2 checks failed)\n  1) accepted: expected None, got Some(-12)\n")
+}
+
+fn test_none_i32_shows_the_value() -> bool {
+    var t = assay::begin("options")
+    let a = assay::none_i32(&mut t, opt_i32(false, 0), "rejected")
+    let c = assay::none_i32(&mut t, opt_i32(true, 9), "accepted")
+    return a && !c && report_is(&t, "assay: options: FAILED (1 of 2 checks failed)\n  1) accepted: expected None, got Some(9)\n")
+}
+
+fn test_is_ok_and_is_err() -> bool {
+    var t = assay::begin("results")
+    let a = assay::is_ok(&mut t, parse("5"), "number")
+    let c = assay::is_err(&mut t, parse("five"), "word")
+    let d = assay::is_ok(&mut t, parse("five"), "word as number")
+    let e = assay::is_err(&mut t, parse("5"), "number as error")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: results: FAILED (2 of 4 checks failed)")
+    ln(&mut w, "  1) word as number: expected Ok, got Err")
+    ln(&mut w, "  2) number as error: expected Err, got Ok")
+    return a && c && !d && !e && report_is_bytes(&t, &w)
+}
+
+fn test_ok_i64() -> bool {
+    var t = assay::begin("results")
+    let a = assay::ok_i64(&mut t, parse("12"), 12, "parsed")
+    let c = assay::ok_i64(&mut t, parse("13"), 12, "wrong")
+    let d = assay::ok_i64(&mut t, parse("?"), 12, "failed")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: results: FAILED (2 of 3 checks failed)")
+    ln(&mut w, "  1) wrong: i64 values differ")
+    ln(&mut w, "       got:  13")
+    ln(&mut w, "       want: 12")
+    ln(&mut w, "       diff: +1 (got - want)")
+    ln(&mut w, "  2) failed: expected Ok(12), got Err")
+    return a && !c && !d && report_is_bytes(&t, &w)
+}
+
+enum Fault {
+    Empty,
+    TooBig(i64),
+}
+
+fn small(n: i32) -> Result<i32, Fault> {
+    if n == 0 {
+        return Result::Err(Fault::Empty)
+    }
+    if n > 9 {
+        return Result::Err(Fault::TooBig(n as i64))
+    }
+    return Result::Ok(n)
+}
+
+fn flag(n: i32) -> Result<bool, Fault> {
+    if n == 0 {
+        return Result::Err(Fault::Empty)
+    }
+    return Result::Ok(n > 0)
+}
+
+fn spell(n: i32) -> Result<bytes, Fault> {
+    if n == 1 {
+        return Result::Ok(b("one"))
+    }
+    return Result::Err(Fault::TooBig(n as i64))
+}
+
+fn test_ok_i32_with_an_enum_error() -> bool {
+    var t = assay::begin("results")
+    let a = assay::ok_i32(&mut t, small(3), 3, "small")
+    let c = assay::ok_i32(&mut t, small(4), 3, "wrong")
+    let d = assay::ok_i32(&mut t, small(0), 3, "empty")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("ok_i32")
+    assay::check(&mut m, a && !c && !d, "verdicts")
+    assay::contains_str(&mut m, &out, "  1) wrong: i32 values differ\n", "value mismatch")
+    assay::contains_str(&mut m, &out, "  2) empty: expected Ok(3), got Err\n", "error")
+    return assay::end(&m)
+}
+
+fn test_ok_bool() -> bool {
+    var t = assay::begin("results")
+    let a = assay::ok_bool(&mut t, flag(1), true, "positive")
+    let c = assay::ok_bool(&mut t, flag(-1), true, "wrong")
+    let d = assay::ok_bool(&mut t, flag(0), true, "empty")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("ok_bool")
+    assay::check(&mut m, a && !c && !d, "verdicts")
+    assay::contains_str(&mut m, &out, "  1) wrong: bool values differ\n", "value mismatch")
+    assay::contains_str(&mut m, &out, "  2) empty: expected Ok(true), got Err\n", "error")
+    return assay::end(&m)
+}
+
+fn test_ok_str() -> bool {
+    var t = assay::begin("results")
+    let a = assay::ok_str(&mut t, spell(1), "one", "spelled")
+    let c = assay::ok_str(&mut t, spell(1), "uno", "wrong")
+    let d = assay::ok_str(&mut t, spell(2), "two", "failed")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    var m = assay::begin("ok_str")
+    assay::check(&mut m, a && !c && !d, "verdicts")
+    assay::contains_str(&mut m, &out, "  1) wrong: bytes differ at offset 0: got 3 bytes, want 3 bytes\n", "value mismatch")
+    assay::contains_str(&mut m, &out, "  2) failed: expected Ok(\"two\"), got Err\n", "error")
+    return assay::end(&m)
+}
+
+fn fault_code(e: Fault) -> i32 {
+    match e {
+        Empty => {
+            return 0
+        }
+        TooBig(n) => {
+            return 1
+        }
+    }
+}
+
+fn test_error_kinds_compare_through_a_code() -> bool {
+    // The pattern for "fails with this error": match in the test, compare
+    // a code.
+    var t = assay::begin("results")
+    match small(12) {
+        Ok(v) => {
+            assay::fail(&mut t, "12 was accepted")
+        }
+        Err(e) => {
+            assay::eq_i32(&mut t, fault_code(e), fault_code(Fault::TooBig(0)), "error kind")
+        }
+    }
+    return assay::end(&t)
+}
+
+// ---------------------------------------------------------------------------
+// The environment
+// ---------------------------------------------------------------------------
+
+fn test_env_get_reads_a_standard_variable() -> bool {
+    // PATH is set in any environment that can run the compiler.
+    var v: bytes = seq_new()
+    var m = assay::begin("env")
+    assay::check(&mut m, assay::env_get("PATH", &mut v), "PATH is set")
+    assay::gt_i32(&mut m, len(v), 0, "PATH has a value")
+    return assay::end(&m)
+}
+
+fn test_env_get_unset_variable_empties_out() -> bool {
+    var v = b("left over")
+    var m = assay::begin("env")
+    assay::is_false(&mut m, assay::env_get("ASSAY_NO_SUCH_VARIABLE_7Q", &mut v), "unset")
+    assay::is_empty(&mut m, &v, "out is emptied")
+    return assay::end(&m)
+}
+
+fn test_env_get_needs_the_whole_name() -> bool {
+    // A prefix of a set name, and a name with the value attached, are not names.
+    var v: bytes = seq_new()
+    var m = assay::begin("env")
+    assay::is_false(&mut m, assay::env_get("PAT", &mut v), "prefix of PATH")
+    assay::is_false(&mut m, assay::env_get("", &mut v), "empty name")
+    assay::is_false(&mut m, assay::env_get("PATH=", &mut v), "name with the separator")
+    return assay::end(&m)
+}
+
+fn test_env_flag_unset_is_off() -> bool {
+    return !assay::env_flag("ASSAY_NO_SUCH_VARIABLE_7Q")
+}
+
+fn test_env_flag_set_variable_is_on() -> bool {
+    return assay::env_flag("PATH")
+}
+
+// ---------------------------------------------------------------------------
+// Golden files
+// ---------------------------------------------------------------------------
+
+fn test_golden_matching_file_passes() -> bool {
+    let path = scratch_path("match.txt")
+    var m = assay::begin("golden")
+    assay::check(&mut m, put_file(&path, "line one\nline two\n"), "fixture written")
+    var t = assay::begin("inner")
+    assay::check(&mut m, assay::golden_with(&mut t, &path, &b("line one\nline two\n"), false, "output"), "passes")
+    assay::check(&mut m, assay::ok(&t), "no failure recorded")
+    assay::eq_i32(&mut m, t.golden_written, 0, "nothing written")
+    unlink(&path)
+    return assay::end(&m)
+}
+
+fn test_golden_mismatch_reports_a_diff_and_keeps_the_file() -> bool {
+    let path = scratch_path("differ.txt")
+    var m = assay::begin("golden")
+    assay::check(&mut m, put_file(&path, "alpha\nbeta\ngamma\n"), "fixture written")
+    var t = assay::begin("inner")
+    assay::is_false(&mut m, assay::golden_with(&mut t, &path, &b("alpha\nBETA\ngamma\n"), false, "listing"), "fails")
+    var w: bytes = seq_new()
+    std::append_str(&mut w, "assay: inner: FAILED (1 of 1 check failed)\n  1) listing: golden file ")
+    std::append_str(&mut w, &path)
+    ln(&mut w, " differs: bytes differ at offset 6 (line 2, column 1): got 17 bytes, want 17 bytes")
+    ln(&mut w, "       got:  \"alpha\\nBETA\\ngamma\\n\"")
+    ln(&mut w, "       want: \"alpha\\nbeta\\ngamma\\n\"")
+    ln(&mut w, "                     ^")
+    ln(&mut w, "       line diff (- want, + got):")
+    ln(&mut w, "       @@ want line 1, got line 1 @@")
+    ln(&mut w, "         alpha")
+    ln(&mut w, "       - beta")
+    ln(&mut w, "       + BETA")
+    ln(&mut w, "         gamma")
+    ln(&mut w, "       (run with ASSAY_UPDATE=1 to accept the new output)")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    assay::eq_bytes(&mut m, &out, &w, "report")
+    file_is(&mut m, &path, "alpha\nbeta\ngamma\n", "file untouched")
+    unlink(&path)
+    return assay::end(&m)
+}
+
+fn test_golden_missing_file_fails_and_creates_nothing() -> bool {
+    let path = scratch_path("missing.txt")
+    unlink(&path)
+    var m = assay::begin("golden")
+    var t = assay::begin("inner")
+    assay::is_false(&mut m, assay::golden_with(&mut t, &path, &b("new output\n"), false, "listing"), "fails")
+    var w: bytes = seq_new()
+    std::append_str(&mut w, "assay: inner: FAILED (1 of 1 check failed)\n  1) listing: golden file ")
+    std::append_str(&mut w, &path)
+    ln(&mut w, " cannot be read (errno 2); run with ASSAY_UPDATE=1 to create it")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    assay::eq_bytes(&mut m, &out, &w, "report")
+    assay::is_false(&mut m, file_exists(&path), "not created")
+    return assay::end(&m)
+}
+
+fn test_golden_update_creates_a_missing_file() -> bool {
+    let path = scratch_path("create.txt")
+    unlink(&path)
+    var m = assay::begin("golden")
+    var t = assay::begin("inner")
+    assay::check(&mut m, assay::golden_with(&mut t, &path, &b("fresh\n"), true, "listing"), "passes")
+    assay::check(&mut m, assay::ok(&t), "no failure recorded")
+    assay::eq_i32(&mut m, t.golden_written, 1, "one file written")
+    file_is(&mut m, &path, "fresh\n", "file created")
+    // The file now matches without updating.
+    assay::check(&mut m, assay::golden_with(&mut t, &path, &b("fresh\n"), false, "listing"), "compares equal afterwards")
+    unlink(&path)
+    return assay::end(&m)
+}
+
+fn test_golden_update_rewrites_a_different_file() -> bool {
+    let path = scratch_path("rewrite.txt")
+    var m = assay::begin("golden")
+    assay::check(&mut m, put_file(&path, "old contents that are longer than the new\n"), "fixture written")
+    var t = assay::begin("inner")
+    assay::check(&mut m, assay::golden_with(&mut t, &path, &b("new\n"), true, "listing"), "passes")
+    assay::eq_i32(&mut m, t.golden_written, 1, "one file written")
+    file_is(&mut m, &path, "new\n", "file replaced, not appended to")
+    var tmp = b(&path)
+    std::append_str(&mut tmp, ".assay-tmp")
+    assay::is_false(&mut m, file_exists(&to_str(tmp)), "temporary file gone")
+    unlink(&path)
+    return assay::end(&m)
+}
+
+fn test_golden_update_leaves_a_matching_file_alone() -> bool {
+    let path = scratch_path("same.txt")
+    var m = assay::begin("golden")
+    assay::check(&mut m, put_file(&path, "same\n"), "fixture written")
+    var t = assay::begin("inner")
+    assay::check(&mut m, assay::golden_with(&mut t, &path, &b("same\n"), true, "listing"), "passes")
+    assay::eq_i32(&mut m, t.golden_written, 0, "nothing written")
+    unlink(&path)
+    return assay::end(&m)
+}
+
+fn test_golden_update_to_empty_output() -> bool {
+    let path = scratch_path("empty.txt")
+    var m = assay::begin("golden")
+    assay::check(&mut m, put_file(&path, "something\n"), "fixture written")
+    var t = assay::begin("inner")
+    assay::check(&mut m, assay::golden_with(&mut t, &path, &b(""), true, "listing"), "passes")
+    file_is(&mut m, &path, "", "file emptied")
+    assay::check(&mut m, assay::golden_with(&mut t, &path, &b(""), false, "listing"), "an empty file matches empty output")
+    unlink(&path)
+    return assay::end(&m)
+}
+
+fn test_golden_update_in_a_missing_directory_fails() -> bool {
+    var m = assay::begin("golden")
+    var t = assay::begin("inner")
+    let path = scratch_path("no-such-dir/out.txt")
+    assay::is_false(&mut m, assay::golden_with(&mut t, &path, &b("x"), true, "listing"), "fails")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    assay::contains_str(&mut m, &out, "  1) listing: cannot write golden file ", "says what failed")
+    assay::ends_with_str(&mut m, &out, "/out.txt (errno 2)\n", "with the errno")
+    return assay::end(&m)
+}
+
+fn test_golden_binary_contents() -> bool {
+    let path = scratch_path("binary.bin")
+    var data: bytes = seq_new()
+    for i in 0..256 {
+        push(data, i as u8)
+    }
+    var m = assay::begin("golden")
+    var t = assay::begin("inner")
+    assay::check(&mut m, assay::golden_with(&mut t, &path, &data, true, "blob"), "written")
+    assay::check(&mut m, assay::golden_with(&mut t, &path, &data, false, "blob"), "read back equal")
+    data[128] = 0
+    assay::is_false(&mut m, assay::golden_with(&mut t, &path, &data, false, "blob"), "a changed byte is seen")
+    var out: bytes = seq_new()
+    assay::report_to(&t, &mut out)
+    assay::contains_str(&mut m, &out, "differs: bytes differ at offset 128", "offset")
+    unlink(&path)
+    return assay::end(&m)
+}
+
+fn test_golden_without_the_variable_compares() -> bool {
+    // ASSAY_UPDATE is not set when the suite runs normally, so `golden`
+    // must not create the file. (With ASSAY_UPDATE=1 this test is skipped:
+    // the update path is covered by the golden_with tests.)
+    if assay::env_flag("ASSAY_UPDATE") {
+        return true
+    }
+    let path = scratch_path("env.txt")
+    unlink(&path)
+    var t = assay::begin("inner")
+    let passed = assay::golden(&mut t, &path, &b("x\n"), "listing")
+    return !passed && !file_exists(&path)
+}
+
+// ---------------------------------------------------------------------------
+// Rng
+// ---------------------------------------------------------------------------
+
+fn test_rng_matches_the_splitmix64_reference() -> bool {
+    // splitmix64.c, seed 1234567: 6457827717110365317, 3203168211198807973,
+    // 9817491932198370423, 4593380528125082431, 16408922859458223821
+    // (the third and fifth are above 2^63 and read as negative i64).
+    var r = assay::rng(1234567)
+    var m = assay::begin("splitmix64")
+    assay::eq_i64(&mut m, assay::rng_next(&mut r), 6457827717110365317, "first")
+    assay::eq_i64(&mut m, assay::rng_next(&mut r), 3203168211198807973, "second")
+    assay::eq_i64(&mut m, assay::rng_next(&mut r), -8629252141511181193, "third")
+    assay::eq_i64(&mut m, assay::rng_next(&mut r), 4593380528125082431, "fourth")
+    assay::eq_i64(&mut m, assay::rng_next(&mut r), -2037821214251327795, "fifth")
+    return assay::end(&m)
+}
+
+fn test_rng_seed_zero_reference() -> bool {
+    // splitmix64.c, seed 0: 16294208416658607535, 7960286522194355700.
+    var r = assay::rng(0)
+    var m = assay::begin("splitmix64")
+    assay::eq_i64(&mut m, assay::rng_next(&mut r), -2152535657050944081, "first")
+    assay::eq_i64(&mut m, assay::rng_next(&mut r), 7960286522194355700, "second")
+    return assay::end(&m)
+}
+
+fn test_rng_same_seed_same_stream() -> bool {
+    var a = assay::rng(-99)
+    var c = assay::rng(-99)
+    var m = assay::begin("rng")
+    for i in 0..100 {
+        assay::eq_i64(&mut m, assay::rng_next(&mut a), assay::rng_next(&mut c), "step")
+    }
+    return assay::end(&m)
+}
+
+fn test_rng_copy_forks_the_stream() -> bool {
+    var a = assay::rng(5)
+    let skip = assay::rng_next(&mut a)
+    var c = a
+    return assay::rng_next(&mut a) == assay::rng_next(&mut c)
+}
+
+fn test_rng_below_stays_in_range() -> bool {
+    var r = assay::rng(1)
+    var m = assay::begin("rng_below")
+    for i in 0..20000 {
+        let n = (i % 37 + 1) as i64
+        assay::in_range_i64(&mut m, assay::rng_below(&mut r, n), 0, n - 1, "value")
+    }
+    return assay::end(&m)
+}
+
+fn test_rng_below_degenerate_bounds() -> bool {
+    var r = assay::rng(1)
+    var m = assay::begin("rng_below")
+    assay::eq_i64(&mut m, assay::rng_below(&mut r, 1), 0, "one")
+    assay::eq_i64(&mut m, assay::rng_below(&mut r, 0), 0, "zero")
+    assay::eq_i64(&mut m, assay::rng_below(&mut r, -5), 0, "negative")
+    assay::eq_i64(&mut m, assay::rng_below(&mut r, i64_min()), 0, "minimum")
+    return assay::end(&m)
+}
+
+fn test_rng_below_is_uniform() -> bool {
+    // 60000 draws over 6 values: each count is 10000 give or take a few
+    // hundred (the standard deviation is 91).
+    var r = assay::rng(2024)
+    var counts: [i64] = seq_new()
+    for i in 0..6 {
+        push(counts, 0)
+    }
+    for i in 0..60000 {
+        let v = assay::rng_below(&mut r, 6)
+        counts[v] = counts[v] + 1
+    }
+    var m = assay::begin("uniform")
+    for i in 0..6 {
+        assay::row(&mut m, i as i64)
+        assay::in_range_i64(&mut m, counts[i], 9500, 10500, "count")
+    }
+    return assay::end(&m)
+}
+
+fn test_rng_below_large_bound() -> bool {
+    // A bound just over a power of two exercises the rejection loop.
+    var r = assay::rng(3)
+    let n: i64 = 4611686018427387905
+    var m = assay::begin("rng_below")
+    var high = 0
+    for i in 0..2000 {
+        let v = assay::rng_below(&mut r, n)
+        assay::in_range_i64(&mut m, v, 0, n - 1, "value")
+        if v > n / 2 {
+            high = high + 1
+        }
+    }
+    assay::in_range_i32(&mut m, high, 850, 1150, "about half in the upper half")
+    return assay::end(&m)
+}
+
+fn test_rng_range_bounds() -> bool {
+    var r = assay::rng(4)
+    var m = assay::begin("rng_range")
+    var low_seen = false
+    var high_seen = false
+    for i in 0..2000 {
+        let v = assay::rng_range(&mut r, -3, 3)
+        assay::in_range_i64(&mut m, v, -3, 3, "value")
+        if v == -3 {
+            low_seen = true
+        }
+        if v == 3 {
+            high_seen = true
+        }
+    }
+    assay::check(&mut m, low_seen && high_seen, "both ends are reached")
+    assay::eq_i64(&mut m, assay::rng_range(&mut r, 7, 7), 7, "single value")
+    assay::in_range_i64(&mut m, assay::rng_range(&mut r, 5, -5), -5, 5, "reversed bounds are swapped")
+    return assay::end(&m)
+}
+
+fn test_rng_range_full_i64() -> bool {
+    var r = assay::rng(5)
+    var negative = 0
+    for i in 0..1000 {
+        if assay::rng_range(&mut r, i64_min(), i64_max()) < 0 {
+            negative = negative + 1
+        }
+    }
+    var m = assay::begin("rng_range")
+    assay::in_range_i32(&mut m, negative, 400, 600, "about half negative")
+    return assay::end(&m)
+}
+
+fn test_rng_range_near_the_extremes() -> bool {
+    var r = assay::rng(6)
+    var m = assay::begin("rng_range")
+    for i in 0..200 {
+        assay::ge_i64(&mut m, assay::rng_range(&mut r, i64_max() - 2, i64_max()), i64_max() - 2, "top")
+        assay::le_i64(&mut m, assay::rng_range(&mut r, i64_min(), i64_min() + 2), i64_min() + 2, "bottom")
+    }
+    return assay::end(&m)
+}
+
+fn test_rng_f64_is_in_the_unit_interval() -> bool {
+    var r = assay::rng(7)
+    var sum = 0.0
+    var m = assay::begin("rng_f64")
+    for i in 0..10000 {
+        let x = assay::rng_f64(&mut r)
+        assay::ge_f64(&mut m, x, 0.0, "at least 0")
+        assay::lt_f64(&mut m, x, 1.0, "below 1")
+        sum = sum + x
+    }
+    assay::near_f64(&mut m, sum / 10000.0, 0.5, 0.02, "mean")
+    return assay::end(&m)
+}
+
+// ---------------------------------------------------------------------------
+// Property tests: the protocol
+// ---------------------------------------------------------------------------
+
+fn test_prop_runs_every_case() -> bool {
+    var p = assay::prop_begin("always", 37)
+    assay::prop_seed(&mut p, 1)
+    var runs = 0
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_i64(&mut p, 0, 10)
+        runs = runs + 1
+        assay::prop_result(&mut p, true)
+    }
+    return runs == 37 && !assay::prop_failed(&p) && assay::prop_end(&p)
+}
+
+fn test_prop_cases_below_one_is_one() -> bool {
+    var p = assay::prop_begin("once", 0)
+    var runs = 0
+    while assay::prop_next(&mut p) {
+        runs = runs + 1
+    }
+    var q = assay::prop_begin("once", -5)
+    while assay::prop_next(&mut q) {
+        runs = runs + 1
+    }
+    return runs == 2
+}
+
+fn test_prop_passing_report() -> bool {
+    var p = assay::prop_begin("round trip", 50)
+    assay::prop_seed(&mut p, 7)
+    while assay::prop_next(&mut p) {
+        assay::prop_result(&mut p, true)
+    }
+    return prop_report_is(&p, &b("assay: round trip: ok (50 cases, seed 7)\n"))
+}
+
+fn test_prop_next_stays_false_when_done() -> bool {
+    var p = assay::prop_begin("done", 2)
+    while assay::prop_next(&mut p) {
+        assay::prop_result(&mut p, true)
+    }
+    return !assay::prop_next(&mut p) && !assay::prop_next(&mut p)
+}
+
+fn test_prop_size_grows_from_zero_to_the_maximum() -> bool {
+    var p = assay::prop_begin("sizes", 100)
+    var m = assay::begin("sizes")
+    var last = -1
+    var first = -1
+    while assay::prop_next(&mut p) {
+        let s = assay::gen_size(&p)
+        if first < 0 {
+            first = s
+        }
+        assay::ge_i32(&mut m, s, last, "never shrinks")
+        last = s
+    }
+    assay::eq_i32(&mut m, first, 0, "first size")
+    assay::eq_i32(&mut m, last, 64, "last size")
+    return assay::end(&m)
+}
+
+fn test_prop_max_size() -> bool {
+    var p = assay::prop_begin("sizes", 11)
+    assay::prop_max_size(&mut p, 10)
+    var sizes: [i64] = seq_new()
+    while assay::prop_next(&mut p) {
+        push(sizes, assay::gen_size(&p) as i64)
+    }
+    var want: [i64] = seq_new()
+    for i in 0..11 {
+        push(want, i as i64)
+    }
+    var m = assay::begin("sizes")
+    assay::eq_i64s(&mut m, &sizes, &want, "one step per case")
+    return assay::end(&m)
+}
+
+fn test_prop_single_case_has_the_maximum_size() -> bool {
+    var p = assay::prop_begin("sizes", 1)
+    assay::prop_max_size(&mut p, 9)
+    var size = -1
+    while assay::prop_next(&mut p) {
+        size = assay::gen_size(&p)
+    }
+    var q = assay::prop_begin("sizes", 5)
+    assay::prop_max_size(&mut q, -3)
+    var top = -1
+    while assay::prop_next(&mut q) {
+        top = assay::gen_size(&q)
+    }
+    return size == 9 && top == 0
+}
+
+// The values a property with this name and seed generates.
+fn sample_cases(name: &str, seed: i64) -> [i64] {
+    var p = assay::prop_begin(name, 40)
+    assay::prop_seed(&mut p, seed)
+    var seen: [i64] = seq_new()
+    while assay::prop_next(&mut p) {
+        push(seen, assay::gen_i64(&mut p, -1000000, 1000000))
+        let s = assay::gen_bytes(&mut p, 8)
+        for c in s {
+            push(seen, c as i64)
+        }
+    }
+    return seen
+}
+
+fn same_i64s(a: &[i64], c: &[i64]) -> bool {
+    if len(a) != len(c) {
+        return false
+    }
+    for i in 0..len(a) {
+        if a[i] != c[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_prop_same_seed_same_cases() -> bool {
+    let a = sample_cases("p", 99)
+    let c = sample_cases("p", 99)
+    var m = assay::begin("determinism")
+    assay::eq_i64s(&mut m, &a, &c, "two runs")
+    assay::gt_i32(&mut m, len(a), 40, "something was generated")
+    return assay::end(&m)
+}
+
+fn test_prop_seed_changes_the_cases() -> bool {
+    let a = sample_cases("p", 99)
+    let c = sample_cases("p", 100)
+    return !same_i64s(&a, &c)
+}
+
+fn test_prop_name_changes_the_cases() -> bool {
+    let a = sample_cases("encode", 99)
+    let c = sample_cases("decode", 99)
+    return !same_i64s(&a, &c)
+}
+
+fn test_prop_seed_is_default_or_from_the_environment() -> bool {
+    let p = assay::prop_begin("seeded", 1)
+    var text: bytes = seq_new()
+    var want = assay::default_seed()
+    if assay::env_get("ASSAY_SEED", &mut text) {
+        match std::parse_i64_decimal(&text) {
+            Some(v) => {
+                want = v
+            }
+            None => {
+            }
+        }
+    }
+    var m = assay::begin("seed")
+    assay::eq_i64(&mut m, p.seed, want, "seed")
+    assay::eq_i64(&mut m, assay::default_seed(), 20141106, "documented default")
+    return assay::end(&m)
+}
+
+fn test_prop_seed_after_the_first_case_is_ignored() -> bool {
+    var p = assay::prop_begin("late", 3)
+    assay::prop_seed(&mut p, 5)
+    var first = true
+    while assay::prop_next(&mut p) {
+        if first {
+            assay::prop_seed(&mut p, 6)
+            first = false
+        }
+    }
+    return p.seed == 5
+}
+
+fn test_prop_unpinned_report_says_how_to_reproduce() -> bool {
+    var p = assay::prop_begin("never", 10)
+    while assay::prop_next(&mut p) {
+        assay::prop_result(&mut p, false)
+    }
+    var w: bytes = seq_new()
+    std::append_str(&mut w, "assay: never: FAILED (case 1 of 10 falsified the property, seed ")
+    std::append_i64_decimal(&mut w, p.seed)
+    ln(&mut w, ")")
+    ln(&mut w, "  shrunk from 0 draws to 0 in 0 replays")
+    ln(&mut w, "  minimal failing case:")
+    ln(&mut w, "    (no values were generated)")
+    std::append_str(&mut w, "  reproduce with ASSAY_SEED=")
+    std::append_i64_decimal(&mut w, p.seed)
+    push(w, '\n')
+    return prop_report_is(&p, &w)
+}
+
+fn test_prop_missing_result_counts_as_passed() -> bool {
+    var p = assay::prop_begin("silent", 20)
+    var runs = 0
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_i64(&mut p, 0, 9)
+        runs = runs + 1
+    }
+    return runs == 20 && !assay::prop_failed(&p)
+}
+
+fn test_prop_results_in_one_run_combine() -> bool {
+    var p = assay::prop_begin("combined", 5)
+    assay::prop_seed(&mut p, 1)
+    while assay::prop_next(&mut p) {
+        assay::prop_result(&mut p, true)
+        assay::prop_result(&mut p, false)
+        assay::prop_result(&mut p, true)
+    }
+    return assay::prop_failed(&p) && p.failed_case == 1
+}
+
+fn test_prop_stops_generating_after_a_failure() -> bool {
+    var p = assay::prop_begin("third", 50)
+    assay::prop_seed(&mut p, 1)
+    var fresh = 0
+    var replayed = 0
+    while assay::prop_next(&mut p) {
+        if assay::prop_replaying(&p) {
+            replayed = replayed + 1
+        } else {
+            fresh = fresh + 1
+        }
+        let x = assay::gen_i64(&mut p, 0, 100)
+        assay::prop_result(&mut p, fresh < 3)
+    }
+    var m = assay::begin("after a failure")
+    assay::eq_i32(&mut m, fresh, 3, "fresh cases")
+    assay::eq_i32(&mut m, p.failed_case, 3, "failing case number")
+    assay::ge_i32(&mut m, replayed, 1, "the minimal case is shown once at least")
+    assay::eq_i32(&mut m, replayed, p.replays + 1, "replays plus the final showing")
+    return assay::end(&m)
+}
+
+fn test_prop_end_reports_a_failure() -> bool {
+    var p = assay::prop_begin("expected failure (this output is part of the test)", 5)
+    assay::prop_seed(&mut p, 1)
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_i64(&mut p, 0, 100)
+        assay::prop_result(&mut p, x < 0)
+    }
+    return !assay::prop_end(&p)
+}
+
+fn test_prop_generators_outside_the_loop_give_simplest_values() -> bool {
+    var p = assay::prop_begin("outside", 5)
+    var m = assay::begin("outside the loop")
+    assay::eq_i64(&mut m, assay::gen_i64(&mut p, -5, 5), 0, "i64 around zero")
+    assay::eq_i64(&mut m, assay::gen_i64(&mut p, 10, 20), 10, "i64 above zero")
+    assay::eq_i64(&mut m, assay::gen_i64(&mut p, -20, -10), -10, "i64 below zero")
+    assay::eq_bool(&mut m, assay::gen_bool(&mut p), false, "bool")
+    assay::eq_f64(&mut m, assay::gen_f64(&mut p), 0.0, "f64")
+    let nothing = assay::gen_bytes(&mut p, 10)
+    assay::eq_i32(&mut m, len(nothing), 0, "bytes")
+    assay::eq_i32(&mut m, len(p.draws), 0, "nothing is recorded")
+    while assay::prop_next(&mut p) {
+        assay::prop_result(&mut p, true)
+    }
+    assay::eq_i32(&mut m, assay::gen_index(&mut p, 10), 0, "after the loop")
+    return assay::end(&m)
+}
+
+// ---------------------------------------------------------------------------
+// Property tests: shrinking
+// ---------------------------------------------------------------------------
+
+fn total(xs: &[i64]) -> i64 {
+    var sum: i64 = 0
+    for x in xs {
+        sum = sum + x
+    }
+    return sum
+}
+
+fn test_shrink_sum_over_a_bound_to_one_minimal_element() -> bool {
+    var p = assay::prop_begin("sum stays small", 100)
+    assay::prop_seed(&mut p, 42)
+    var last: [i64] = seq_new()
+    while assay::prop_next(&mut p) {
+        let xs = assay::gen_i64s(&mut p, 0, 1000, 20)
+        assay::prop_result(&mut p, total(&xs) <= 100)
+        last = xs
+    }
+    var want: [i64] = seq_new()
+    push(want, 101)
+    var m = assay::begin("shrunk")
+    assay::check(&mut m, assay::prop_failed(&p), "the property fails")
+    assay::eq_i64s(&mut m, &last, &want, "minimal case")
+    return assay::end(&m)
+}
+
+fn test_shrink_sum_from_many_seeds() -> bool {
+    // The minimum must not depend on where the search started.
+    var want: [i64] = seq_new()
+    push(want, 101)
+    var m = assay::begin("shrunk")
+    for seed in 0..25 {
+        assay::row(&mut m, seed as i64)
+        var p = assay::prop_begin("sum stays small", 200)
+        assay::prop_seed(&mut p, seed as i64)
+        var last: [i64] = seq_new()
+        while assay::prop_next(&mut p) {
+            let xs = assay::gen_i64s(&mut p, 0, 1000, 30)
+            assay::prop_result(&mut p, total(&xs) <= 100)
+            last = xs
+        }
+        assay::eq_i64s(&mut m, &last, &want, "minimal case")
+    }
+    return assay::end(&m)
+}
+
+fn test_shrink_contains_a_large_value_to_exactly_that_value() -> bool {
+    var want: [i64] = seq_new()
+    push(want, 1000)
+    var m = assay::begin("shrunk")
+    for seed in 0..25 {
+        assay::row(&mut m, seed as i64)
+        var p = assay::prop_begin("no element reaches 1000", 200)
+        assay::prop_seed(&mut p, seed as i64)
+        var last: [i64] = seq_new()
+        while assay::prop_next(&mut p) {
+            let xs = assay::gen_i64s(&mut p, 0, 5000, 30)
+            var good = true
+            for x in xs {
+                if x >= 1000 {
+                    good = false
+                }
+            }
+            assay::prop_result(&mut p, good)
+            last = xs
+        }
+        assay::eq_i64s(&mut m, &last, &want, "minimal case")
+    }
+    return assay::end(&m)
+}
+
+fn test_shrink_report() -> bool {
+    var p = assay::prop_begin("sum stays small", 100)
+    assay::prop_seed(&mut p, 42)
+    while assay::prop_next(&mut p) {
+        let xs = assay::gen_i64s(&mut p, 0, 1000, 20)
+        assay::prop_note_i64(&mut p, "sum", total(&xs))
+        assay::prop_result(&mut p, total(&xs) <= 100)
+    }
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: sum stays small: FAILED (case 5 of 100 falsified the property, seed 42)")
+    ln(&mut w, "  shrunk from 5 draws to 3 in 71 replays")
+    ln(&mut w, "  minimal failing case:")
+    ln(&mut w, "    i64s in [0, 1000] (len 1): [101]")
+    ln(&mut w, "    sum = 101")
+    return prop_report_is(&p, &w)
+}
+
+fn test_shrink_report_includes_the_check_report() -> bool {
+    var p = assay::prop_begin("small", 200)
+    assay::prop_seed(&mut p, 3)
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_i64(&mut p, 0, 100000)
+        var t = assay::begin("case")
+        assay::lt_i64(&mut t, x, 777, "x")
+        assay::prop_check(&mut p, &t)
+    }
+    var out: bytes = seq_new()
+    assay::prop_report_to(&p, &mut out)
+    var w: bytes = seq_new()
+    ln(&mut w, "  minimal failing case:")
+    ln(&mut w, "    i64 in [0, 100000]: 777")
+    ln(&mut w, "  check report of the minimal case:")
+    ln(&mut w, "    assay: case: FAILED (1 of 1 check failed)")
+    ln(&mut w, "      1) x: expected got < bound")
+    ln(&mut w, "           got:   777")
+    ln(&mut w, "           bound: 777")
+    var m = assay::begin("report")
+    assay::ends_with(&mut m, &out, &w, "the end of the report")
+    return assay::end(&m)
+}
+
+fn test_prop_check_passing_runs_pass() -> bool {
+    var p = assay::prop_begin("fine", 30)
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_i64(&mut p, 0, 10)
+        var t = assay::begin("case")
+        assay::le_i64(&mut t, x, 10, "x")
+        assay::prop_check(&mut p, &t)
+    }
+    return !assay::prop_failed(&p)
+}
+
+// The minimal failing value of `gen_i64(low, high)` for "x is on the wrong
+// side of `bound`": above it when `above`, else below it.
+fn shrunk_i64(seed: i64, low: i64, high: i64, bound: i64, above: bool) -> i64 {
+    var p = assay::prop_begin("threshold", 500)
+    assay::prop_seed(&mut p, seed)
+    var last: i64 = 0
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_i64(&mut p, low, high)
+        if above {
+            assay::prop_result(&mut p, x < bound)
+        } else {
+            assay::prop_result(&mut p, x > bound)
+        }
+        last = x
+    }
+    if !assay::prop_failed(&p) {
+        return 0
+    }
+    return last
+}
+
+fn test_shrink_i64_to_a_positive_threshold() -> bool {
+    var m = assay::begin("threshold")
+    for seed in 0..10 {
+        assay::row(&mut m, seed as i64)
+        assay::eq_i64(&mut m, shrunk_i64(seed as i64, -1000, 1000, 50, true), 50, "x >= 50")
+    }
+    return assay::end(&m)
+}
+
+fn test_shrink_i64_to_a_negative_threshold() -> bool {
+    var m = assay::begin("threshold")
+    for seed in 0..10 {
+        assay::row(&mut m, seed as i64)
+        assay::eq_i64(&mut m, shrunk_i64(seed as i64, -1000, 1000, -50, false), -50, "x <= -50")
+    }
+    return assay::end(&m)
+}
+
+fn test_shrink_i64_in_a_range_above_zero() -> bool {
+    var m = assay::begin("threshold")
+    assay::eq_i64(&mut m, shrunk_i64(1, 100, 200, 150, true), 150, "x >= 150 in 100..=200")
+    assay::eq_i64(&mut m, shrunk_i64(1, 100, 200, 100, true), 100, "every value fails: the lowest")
+    return assay::end(&m)
+}
+
+fn test_shrink_i64_in_a_range_below_zero() -> bool {
+    var m = assay::begin("threshold")
+    assay::eq_i64(&mut m, shrunk_i64(1, -200, -100, -150, false), -150, "x <= -150 in -200..=-100")
+    assay::eq_i64(&mut m, shrunk_i64(1, -200, -100, -100, false), -100, "every value fails: the highest")
+    return assay::end(&m)
+}
+
+fn test_shrink_i64_over_the_full_range() -> bool {
+    var m = assay::begin("threshold")
+    for seed in 0..5 {
+        assay::row(&mut m, seed as i64)
+        assay::eq_i64(&mut m, shrunk_i64(seed as i64, i64_min(), i64_max(), 1099511627776, true), 1099511627776, "x >= 2^40")
+        assay::eq_i64(&mut m, shrunk_i64(seed as i64, i64_min(), i64_max(), -1099511627776, false), -1099511627776, "x <= -2^40")
+    }
+    return assay::end(&m)
+}
+
+fn test_shrink_i64_extremes_are_reachable_and_stay() -> bool {
+    var m = assay::begin("threshold")
+    assay::eq_i64(&mut m, shrunk_i64(2, i64_min(), i64_max(), i64_max(), true), i64_max(), "only the maximum fails")
+    assay::eq_i64(&mut m, shrunk_i64(2, i64_min(), i64_max(), i64_min(), false), i64_min(), "only the minimum fails")
+    return assay::end(&m)
+}
+
+fn test_shrink_two_values_moves_the_sum_into_the_second() -> bool {
+    var p = assay::prop_begin("a + b stays small", 300)
+    assay::prop_seed(&mut p, 5)
+    var a: i64 = 0
+    var c: i64 = 0
+    while assay::prop_next(&mut p) {
+        a = assay::gen_i64(&mut p, 0, 1000)
+        c = assay::gen_i64(&mut p, 0, 1000)
+        assay::prop_result(&mut p, a + c <= 100)
+    }
+    var m = assay::begin("shrunk")
+    assay::eq_i64(&mut m, a, 0, "first")
+    assay::eq_i64(&mut m, c, 101, "second")
+    return assay::end(&m)
+}
+
+fn test_shrink_bytes_to_the_shortest_failing_length() -> bool {
+    var p = assay::prop_begin("short", 300)
+    assay::prop_seed(&mut p, 6)
+    var last: bytes = seq_new()
+    while assay::prop_next(&mut p) {
+        let s = assay::gen_bytes(&mut p, 40)
+        assay::prop_result(&mut p, len(s) < 3)
+        last = s
+    }
+    var m = assay::begin("shrunk")
+    assay::eq_str(&mut m, &last, "\0\0\0", "three simplest bytes")
+    return assay::end(&m)
+}
+
+fn test_shrink_bytes_to_the_one_offending_byte() -> bool {
+    var p = assay::prop_begin("no high bytes", 300)
+    assay::prop_seed(&mut p, 7)
+    var last: bytes = seq_new()
+    while assay::prop_next(&mut p) {
+        let s = assay::gen_bytes(&mut p, 40)
+        var good = true
+        for c in s {
+            if c >= 128 {
+                good = false
+            }
+        }
+        assay::prop_result(&mut p, good)
+        last = s
+    }
+    var want: bytes = seq_new()
+    push(want, 128)
+    var m = assay::begin("shrunk")
+    assay::eq_bytes(&mut m, &last, &want, "one byte, the lowest high one")
+    return assay::end(&m)
+}
+
+fn test_shrink_ascii_to_the_simplest_upper_case_letter() -> bool {
+    var p = assay::prop_begin("lower case", 300)
+    assay::prop_seed(&mut p, 8)
+    var last: bytes = seq_new()
+    while assay::prop_next(&mut p) {
+        let s = assay::gen_ascii(&mut p, 30)
+        var good = true
+        for c in s {
+            if c >= 'A' && c <= 'Z' {
+                good = false
+            }
+        }
+        assay::prop_result(&mut p, good)
+        last = s
+    }
+    var m = assay::begin("shrunk")
+    assay::eq_str(&mut m, &last, "A", "minimal case")
+    return assay::end(&m)
+}
+
+fn test_shrink_utf8_to_the_first_two_byte_character() -> bool {
+    var p = assay::prop_begin("ascii only", 300)
+    assay::prop_seed(&mut p, 9)
+    var last: bytes = seq_new()
+    while assay::prop_next(&mut p) {
+        let s = assay::gen_utf8(&mut p, 30)
+        var good = true
+        for c in s {
+            if c >= 128 {
+                good = false
+            }
+        }
+        assay::prop_result(&mut p, good)
+        last = s
+    }
+    var m = assay::begin("shrunk")
+    assay::eq_str(&mut m, &last, "\xc2\x80", "U+0080")
+    return assay::end(&m)
+}
+
+fn test_shrink_from_alphabet_to_the_first_symbols() -> bool {
+    var p = assay::prop_begin("short words", 300)
+    assay::prop_seed(&mut p, 10)
+    var last: bytes = seq_new()
+    while assay::prop_next(&mut p) {
+        let s = assay::gen_from(&mut p, &b("xyz"), 30)
+        assay::prop_result(&mut p, len(s) < 2 || s[len(s) - 1] != 'z')
+        last = s
+    }
+    var m = assay::begin("shrunk")
+    assay::eq_str(&mut m, &last, "xz", "two symbols, ending in z")
+    return assay::end(&m)
+}
+
+fn test_shrink_permutation_to_one_swap() -> bool {
+    var p = assay::prop_begin("identity", 100)
+    assay::prop_seed(&mut p, 11)
+    var last: [i32] = seq_new()
+    while assay::prop_next(&mut p) {
+        let v = assay::gen_permutation(&mut p, 5)
+        var identity = true
+        for i in 0..5 {
+            if v[i] != i {
+                identity = false
+            }
+        }
+        assay::prop_result(&mut p, identity)
+        last = v
+    }
+    var want: [i32] = seq_new()
+    push(want, 0)
+    push(want, 1)
+    push(want, 2)
+    push(want, 4)
+    push(want, 3)
+    var m = assay::begin("shrunk")
+    assay::eq_i32s(&mut m, &last, &want, "the last two swapped")
+    return assay::end(&m)
+}
+
+fn test_shrink_f64_to_a_small_whole_number() -> bool {
+    var m = assay::begin("shrunk")
+    for seed in 0..10 {
+        assay::row(&mut m, seed as i64)
+        var p = assay::prop_begin("at most 1.5", 300)
+        assay::prop_seed(&mut p, seed as i64)
+        var last = 0.0
+        while assay::prop_next(&mut p) {
+            let x = assay::gen_f64(&mut p)
+            assay::prop_result(&mut p, !(x > 1.5))
+            last = x
+        }
+        assay::eq_f64(&mut m, last, 2.0, "minimal case")
+    }
+    return assay::end(&m)
+}
+
+fn test_shrink_f64_nan_stays_nan() -> bool {
+    var p = assay::prop_begin("never nan", 300)
+    assay::prop_seed(&mut p, 1)
+    var last = 0.0
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_f64(&mut p)
+        assay::prop_result(&mut p, x == x)
+        last = x
+    }
+    return assay::prop_failed(&p) && last != last
+}
+
+fn test_shrink_bool_and_index() -> bool {
+    var p = assay::prop_begin("choices", 300)
+    assay::prop_seed(&mut p, 12)
+    var flag_seen = false
+    var index = 0
+    while assay::prop_next(&mut p) {
+        flag_seen = assay::gen_bool(&mut p)
+        index = assay::gen_index(&mut p, 10)
+        assay::prop_result(&mut p, !(flag_seen && index >= 3))
+    }
+    var m = assay::begin("shrunk")
+    assay::check(&mut m, flag_seen, "the flag has to stay true")
+    assay::eq_i32(&mut m, index, 3, "the lowest failing index")
+    return assay::end(&m)
+}
+
+struct Span {
+    start: i64,
+    end: i64,
+}
+
+fn test_shrink_a_collection_built_with_gen_more() -> bool {
+    // A list of spans fails when any span is reversed. The minimal case is
+    // one span, (1, 0).
+    var p = assay::prop_begin("spans are ordered", 300)
+    assay::prop_seed(&mut p, 13)
+    var count = 0
+    var first = Span { start: 0, end: 0 }
+    while assay::prop_next(&mut p) {
+        var spans: [Span] = seq_new()
+        while assay::gen_more(&mut p, len(spans), 20) {
+            let s = assay::gen_i64(&mut p, 0, 100)
+            let e = assay::gen_i64(&mut p, 0, 100)
+            push(spans, Span { start: s, end: e })
+        }
+        var good = true
+        for s in spans {
+            if s.start > s.end {
+                good = false
+            }
+        }
+        assay::prop_result(&mut p, good)
+        count = len(spans)
+        if count > 0 {
+            first = spans[0]
+        }
+    }
+    var m = assay::begin("shrunk")
+    assay::eq_i32(&mut m, count, 1, "one span")
+    assay::eq_i64(&mut m, first.start, 1, "start")
+    assay::eq_i64(&mut m, first.end, 0, "end")
+    return assay::end(&m)
+}
+
+fn test_shrink_i32s() -> bool {
+    var p = assay::prop_begin("no negative", 300)
+    assay::prop_seed(&mut p, 14)
+    var last: [i32] = seq_new()
+    while assay::prop_next(&mut p) {
+        let xs = assay::gen_i32s(&mut p, -2147483647 - 1, 2147483647, 30)
+        var good = true
+        for x in xs {
+            if x < 0 {
+                good = false
+            }
+        }
+        assay::prop_result(&mut p, good)
+        last = xs
+    }
+    var want: [i32] = seq_new()
+    push(want, -1)
+    var m = assay::begin("shrunk")
+    assay::eq_i32s(&mut m, &last, &want, "minimal case")
+    return assay::end(&m)
+}
+
+fn test_shrink_limit_zero_turns_shrinking_off() -> bool {
+    var p = assay::prop_begin("unshrunk", 100)
+    assay::prop_seed(&mut p, 42)
+    assay::prop_shrink_limit(&mut p, 0)
+    var runs = 0
+    while assay::prop_next(&mut p) {
+        let xs = assay::gen_i64s(&mut p, 0, 1000, 20)
+        assay::prop_result(&mut p, total(&xs) <= 100)
+        runs = runs + 1
+    }
+    var out: bytes = seq_new()
+    assay::prop_report_to(&p, &mut out)
+    var m = assay::begin("no shrinking")
+    assay::eq_i32(&mut m, p.replays, 0, "replays")
+    assay::eq_i32(&mut m, runs, p.failed_case + 1, "the cases and one showing")
+    assay::contains_str(&mut m, &out, "  shrunk from 5 draws to 5 in 0 replays (replay limit reached; the case may not be minimal)\n", "says so")
+    return assay::end(&m)
+}
+
+fn test_shrink_limit_bounds_the_effort() -> bool {
+    var p = assay::prop_begin("bounded", 100)
+    assay::prop_seed(&mut p, 42)
+    assay::prop_shrink_limit(&mut p, 7)
+    var runs = 0
+    while assay::prop_next(&mut p) {
+        let xs = assay::gen_i64s(&mut p, 0, 1000000, 40)
+        assay::prop_result(&mut p, total(&xs) <= 100)
+        runs = runs + 1
+    }
+    var m = assay::begin("bounded")
+    assay::eq_i32(&mut m, p.replays, 7, "replays")
+    assay::eq_i32(&mut m, runs, p.failed_case + 8, "cases, replays and one showing")
+    assay::check(&mut m, p.exhausted, "marked as cut short")
+    return assay::end(&m)
+}
+
+fn test_shrink_default_limit_bounds_a_hard_case() -> bool {
+    // Every run fails and every stream is acceptable, so the shrinker
+    // could go on for a long time: 60 integers to minimise one by one.
+    var p = assay::prop_begin("hopeless", 10)
+    assay::prop_seed(&mut p, 1)
+    assay::prop_max_size(&mut p, 1000)
+    var runs = 0
+    while assay::prop_next(&mut p) {
+        var xs: [i64] = seq_new()
+        for i in 0..60 {
+            push(xs, assay::gen_i64(&mut p, i64_min(), i64_max()))
+        }
+        var odd = 0
+        for x in xs {
+            if x != 0 {
+                odd = odd + 1
+            }
+        }
+        assay::prop_result(&mut p, odd < 60)
+        runs = runs + 1
+    }
+    var m = assay::begin("bounded")
+    assay::check(&mut m, assay::prop_failed(&p), "it fails")
+    assay::le_i32(&mut m, p.replays, 2000, "at most the default limit")
+    return assay::end(&m)
+}
+
+fn test_flaky_property_is_reported() -> bool {
+    // The body fails on its fourth run only, whatever was generated.
+    var p = assay::prop_begin("flaky", 50)
+    assay::prop_seed(&mut p, 1)
+    var runs = 0
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_i64(&mut p, 0, 100)
+        runs = runs + 1
+        assay::prop_result(&mut p, runs != 4)
+    }
+    var out: bytes = seq_new()
+    assay::prop_report_to(&p, &mut out)
+    var m = assay::begin("flaky")
+    assay::check(&mut m, assay::prop_failed(&p), "still a failure")
+    assay::contains_str(&mut m, &out, "  warning: the minimal case passed when it was replayed; the loop body does not depend only on the generated values\n", "warning")
+    return assay::end(&m)
+}
+
+fn test_prop_note_bytes_in_the_report() -> bool {
+    var p = assay::prop_begin("noted", 100)
+    assay::prop_seed(&mut p, 2)
+    while assay::prop_next(&mut p) {
+        let s = assay::gen_ascii(&mut p, 10)
+        var encoded = b("<")
+        std::append_bytes(&mut encoded, &s)
+        push(encoded, '>')
+        assay::prop_note_bytes(&mut p, "encoded", &encoded)
+        assay::prop_result(&mut p, len(s) < 2)
+    }
+    var out: bytes = seq_new()
+    assay::prop_report_to(&p, &mut out)
+    var m = assay::begin("notes")
+    assay::contains_str(&mut m, &out, "    ascii (len 2): \"aa\"\n    encoded = \"<aa>\"\n", "value then note")
+    return assay::end(&m)
+}
+
+fn test_shrinking_replays_do_not_leak_into_the_report() -> bool {
+    // Only the final showing writes the case log: one line per generator call.
+    var p = assay::prop_begin("log", 100)
+    assay::prop_seed(&mut p, 3)
+    while assay::prop_next(&mut p) {
+        let a = assay::gen_i64(&mut p, 0, 9)
+        let s = assay::gen_bool(&mut p)
+        let f = assay::gen_f64_range(&mut p, 0.0, 1.0)
+        let i = assay::gen_index(&mut p, 4)
+        let w = assay::gen_weighted(&mut p, &i3(1, 2, 3))
+        let u = assay::gen_uniform_i64(&mut p, -5, 5)
+        let x = assay::gen_i32(&mut p, -5, 5)
+        let y = assay::gen_f64_finite(&mut p)
+        assay::prop_result(&mut p, false)
+    }
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: log: FAILED (case 1 of 100 falsified the property, seed 3)")
+    ln(&mut w, "  shrunk from 9 draws to 9 in 1 replay")
+    ln(&mut w, "  minimal failing case:")
+    ln(&mut w, "    i64 in [0, 9]: 0")
+    ln(&mut w, "    bool: false")
+    ln(&mut w, "    f64 in [0.0, 1.0]: 0.0")
+    ln(&mut w, "    index below 4: 0")
+    ln(&mut w, "    weighted choice of 3: 0")
+    ln(&mut w, "    uniform i64 in [-5, 5]: 0")
+    ln(&mut w, "    i32 in [-5, 5]: 0")
+    ln(&mut w, "    finite f64: 0.0")
+    return prop_report_is(&p, &w)
+}
+
+// ---------------------------------------------------------------------------
+// Generators
+// ---------------------------------------------------------------------------
+
+fn test_gen_i64_stays_in_range() -> bool {
+    var lows: [i64] = seq_new()
+    var highs: [i64] = seq_new()
+    push(lows, 0)
+    push(highs, 0)
+    push(lows, -1)
+    push(highs, 1)
+    push(lows, 0)
+    push(highs, 255)
+    push(lows, -1000)
+    push(highs, 7)
+    push(lows, 100)
+    push(highs, 200)
+    push(lows, -200)
+    push(highs, -100)
+    push(lows, i64_min())
+    push(highs, i64_max())
+    push(lows, i64_min())
+    push(highs, i64_min() + 3)
+    push(lows, i64_max() - 3)
+    push(highs, i64_max())
+    push(lows, i64_min())
+    push(highs, 0)
+    push(lows, -1)
+    push(highs, i64_max())
+    var m = assay::begin("ranges")
+    for k in 0..len(lows) {
+        assay::row(&mut m, k as i64)
+        var p = assay::prop_begin("range", 400)
+        assay::prop_seed(&mut p, k as i64)
+        while assay::prop_next(&mut p) {
+            let x = assay::gen_i64(&mut p, lows[k], highs[k])
+            assay::in_range_i64(&mut m, x, lows[k], highs[k], "biased")
+            let u = assay::gen_uniform_i64(&mut p, lows[k], highs[k])
+            assay::in_range_i64(&mut m, u, lows[k], highs[k], "uniform")
+        }
+    }
+    return assay::end(&m)
+}
+
+fn test_gen_i64_reversed_bounds_are_swapped() -> bool {
+    var p = assay::prop_begin("reversed", 200)
+    assay::prop_seed(&mut p, 1)
+    var m = assay::begin("reversed")
+    while assay::prop_next(&mut p) {
+        assay::in_range_i64(&mut m, assay::gen_i64(&mut p, 9, -9), -9, 9, "i64")
+        assay::in_range_i32(&mut m, assay::gen_i32(&mut p, 9, -9), -9, 9, "i32")
+        assay::in_range_i64(&mut m, assay::gen_uniform_i64(&mut p, 9, -9), -9, 9, "uniform")
+    }
+    return assay::end(&m)
+}
+
+fn test_gen_i64_is_biased_toward_edges() -> bool {
+    // Uniform draws over 2001 values would hit each about once in 2000
+    // cases; the bias makes the bounds, zero and its neighbours common.
+    var p = assay::prop_begin("edges", 2000)
+    assay::prop_seed(&mut p, 1)
+    var low = 0
+    var high = 0
+    var zero = 0
+    var one = 0
+    var minus = 0
+    var beside = 0
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_i64(&mut p, -1000, 1000)
+        if x == -1000 { low = low + 1 }
+        if x == 1000 { high = high + 1 }
+        if x == 0 { zero = zero + 1 }
+        if x == 1 { one = one + 1 }
+        if x == -1 { minus = minus + 1 }
+        if x == -999 || x == 999 { beside = beside + 1 }
+    }
+    var m = assay::begin("edge bias")
+    assay::ge_i32(&mut m, low, 20, "low bound")
+    assay::ge_i32(&mut m, high, 20, "high bound")
+    assay::ge_i32(&mut m, zero, 20, "zero")
+    assay::ge_i32(&mut m, one, 20, "one")
+    assay::ge_i32(&mut m, minus, 20, "minus one")
+    assay::ge_i32(&mut m, beside, 20, "neighbours of the bounds")
+    return assay::end(&m)
+}
+
+fn test_gen_i64_still_covers_the_middle() -> bool {
+    var p = assay::prop_begin("middle", 2000)
+    assay::prop_seed(&mut p, 2)
+    var middle = 0
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_i64(&mut p, -1000, 1000)
+        if (x > 100 && x < 900) || (x < -100 && x > -900) {
+            middle = middle + 1
+        }
+    }
+    var m = assay::begin("middle")
+    assay::in_range_i32(&mut m, middle, 600, 1400, "plain values")
+    return assay::end(&m)
+}
+
+fn test_gen_i64_full_range_reaches_extremes_and_powers_of_two() -> bool {
+    var p = assay::prop_begin("full", 5000)
+    assay::prop_seed(&mut p, 3)
+    var least = 0
+    var most = 0
+    var small = 0
+    var huge = 0
+    var near_power = 0
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_i64(&mut p, i64_min(), i64_max())
+        if x == i64_min() { least = least + 1 }
+        if x == i64_max() { most = most + 1 }
+        if x > -65536 && x < 65536 { small = small + 1 }
+        if x > 4611686018427387904 || x < -4611686018427387904 { huge = huge + 1 }
+        if x > 2 {
+            // x - 1, x or x + 1 is a power of two.
+            if (x & (x - 1)) == 0 || ((x - 1) & (x - 2)) == 0 || ((x + 1) & x) == 0 {
+                near_power = near_power + 1
+            }
+        }
+    }
+    var m = assay::begin("full range")
+    assay::ge_i32(&mut m, least, 20, "the minimum")
+    assay::ge_i32(&mut m, most, 20, "the maximum")
+    assay::ge_i32(&mut m, small, 500, "small magnitudes")
+    assay::ge_i32(&mut m, huge, 500, "the top bit is used")
+    assay::ge_i32(&mut m, near_power, 100, "powers of two and neighbours")
+    return assay::end(&m)
+}
+
+fn test_gen_uniform_i64_is_uniform() -> bool {
+    var p = assay::prop_begin("uniform", 20000)
+    assay::prop_seed(&mut p, 4)
+    var counts: [i64] = seq_new()
+    for i in 0..10 {
+        push(counts, 0)
+    }
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_uniform_i64(&mut p, -4, 5)
+        counts[x + 4] = counts[x + 4] + 1
+    }
+    var m = assay::begin("uniform")
+    for i in 0..10 {
+        assay::row(&mut m, i as i64)
+        assay::in_range_i64(&mut m, counts[i], 1800, 2200, "count")
+    }
+    return assay::end(&m)
+}
+
+fn test_gen_i32_extremes() -> bool {
+    var p = assay::prop_begin("i32", 3000)
+    assay::prop_seed(&mut p, 5)
+    var least = 0
+    var most = 0
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_i32(&mut p, -2147483647 - 1, 2147483647)
+        if x == -2147483647 - 1 { least = least + 1 }
+        if x == 2147483647 { most = most + 1 }
+    }
+    return least >= 10 && most >= 10
+}
+
+fn test_gen_index() -> bool {
+    var p = assay::prop_begin("index", 3000)
+    assay::prop_seed(&mut p, 6)
+    var counts: [i64] = seq_new()
+    for i in 0..3 {
+        push(counts, 0)
+    }
+    var m = assay::begin("index")
+    while assay::prop_next(&mut p) {
+        let i = assay::gen_index(&mut p, 3)
+        if assay::in_range_i32(&mut m, i, 0, 2, "index") {
+            counts[i] = counts[i] + 1
+        }
+        assay::eq_i32(&mut m, assay::gen_index(&mut p, 1), 0, "one alternative")
+        assay::eq_i32(&mut m, assay::gen_index(&mut p, 0), 0, "no alternative")
+        assay::eq_i32(&mut m, assay::gen_index(&mut p, -4), 0, "negative count")
+    }
+    for i in 0..3 {
+        assay::in_range_i64(&mut m, counts[i], 850, 1150, "about a third each")
+    }
+    return assay::end(&m)
+}
+
+fn test_gen_bool_is_fair() -> bool {
+    var p = assay::prop_begin("coin", 4000)
+    assay::prop_seed(&mut p, 7)
+    var heads = 0
+    while assay::prop_next(&mut p) {
+        if assay::gen_bool(&mut p) {
+            heads = heads + 1
+        }
+    }
+    var m = assay::begin("coin")
+    assay::in_range_i32(&mut m, heads, 1850, 2150, "heads")
+    return assay::end(&m)
+}
+
+fn test_gen_weighted_follows_the_weights() -> bool {
+    var weights: [i64] = seq_new()
+    push(weights, 1)
+    push(weights, 0)
+    push(weights, 3)
+    push(weights, -5)
+    var p = assay::prop_begin("weighted", 4000)
+    assay::prop_seed(&mut p, 8)
+    var counts: [i64] = seq_new()
+    for i in 0..4 {
+        push(counts, 0)
+    }
+    var m = assay::begin("weighted")
+    while assay::prop_next(&mut p) {
+        let i = assay::gen_weighted(&mut p, &weights)
+        if assay::in_range_i32(&mut m, i, 0, 3, "index") {
+            counts[i] = counts[i] + 1
+        }
+    }
+    assay::in_range_i64(&mut m, counts[0], 850, 1150, "weight 1 of 4")
+    assay::eq_i64(&mut m, counts[1], 0, "weight 0")
+    assay::in_range_i64(&mut m, counts[2], 2850, 3150, "weight 3 of 4")
+    assay::eq_i64(&mut m, counts[3], 0, "negative weight")
+    return assay::end(&m)
+}
+
+fn test_gen_weighted_degenerate_weights() -> bool {
+    let none: [i64] = seq_new()
+    var zeros: [i64] = seq_new()
+    push(zeros, 0)
+    push(zeros, -1)
+    var huge: [i64] = seq_new()
+    push(huge, 0)
+    push(huge, i64_max())
+    push(huge, i64_max())
+    var p = assay::prop_begin("weighted", 100)
+    assay::prop_seed(&mut p, 9)
+    var m = assay::begin("weighted")
+    while assay::prop_next(&mut p) {
+        assay::eq_i32(&mut m, assay::gen_weighted(&mut p, &none), -1, "no weights")
+        assay::eq_i32(&mut m, assay::gen_weighted(&mut p, &zeros), -1, "no positive weight")
+        assay::eq_i32(&mut m, assay::gen_weighted(&mut p, &huge), 1, "a weight that would overflow the sum is ignored")
+    }
+    return assay::end(&m)
+}
+
+fn test_gen_f64_produces_special_values() -> bool {
+    var p = assay::prop_begin("floats", 4000)
+    assay::prop_seed(&mut p, 10)
+    var nans = 0
+    var pos_inf = 0
+    var neg_inf = 0
+    var zeros = 0
+    var neg_zeros = 0
+    var whole = 0
+    var fractions = 0
+    var negative = 0
+    var largest = 0
+    var tiny = 0
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_f64(&mut p)
+        if x != x {
+            nans = nans + 1
+        } else if x == inf() {
+            pos_inf = pos_inf + 1
+        } else if x == -inf() {
+            neg_inf = neg_inf + 1
+        } else if x == 0.0 {
+            if 1.0 / x < 0.0 {
+                neg_zeros = neg_zeros + 1
+            } else {
+                zeros = zeros + 1
+            }
+        } else {
+            if x < 0.0 { negative = negative + 1 }
+            if x == 1.7976931348623157e308 { largest = largest + 1 }
+            if x == 5.0e-324 { tiny = tiny + 1 }
+            if std::fabs(x) < 1.0e15 {
+                if std::floor(x) == x {
+                    whole = whole + 1
+                } else {
+                    fractions = fractions + 1
+                }
+            }
+        }
+    }
+    var m = assay::begin("floats")
+    assay::ge_i32(&mut m, nans, 20, "NaN")
+    assay::ge_i32(&mut m, pos_inf, 20, "+inf")
+    assay::ge_i32(&mut m, neg_inf, 20, "-inf")
+    assay::ge_i32(&mut m, zeros, 20, "0.0")
+    assay::ge_i32(&mut m, neg_zeros, 20, "-0.0")
+    assay::ge_i32(&mut m, largest, 20, "the largest finite number")
+    assay::ge_i32(&mut m, tiny, 20, "the smallest subnormal")
+    assay::ge_i32(&mut m, whole, 500, "whole numbers")
+    assay::ge_i32(&mut m, fractions, 200, "fractions")
+    assay::ge_i32(&mut m, negative, 500, "negative numbers")
+    return assay::end(&m)
+}
+
+fn test_gen_f64_finite_is_always_finite() -> bool {
+    var p = assay::prop_begin("finite", 5000)
+    assay::prop_seed(&mut p, 11)
+    var m = assay::begin("finite")
+    var largest = 0
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_f64_finite(&mut p)
+        assay::check(&mut m, x == x, "not NaN")
+        assay::check(&mut m, x != inf() && x != -inf(), "not infinite")
+        if x == 1.7976931348623157e308 {
+            largest = largest + 1
+        }
+    }
+    assay::ge_i32(&mut m, largest, 20, "the largest finite number still appears")
+    return assay::end(&m)
+}
+
+fn test_gen_f64_range() -> bool {
+    var p = assay::prop_begin("range", 4000)
+    assay::prop_seed(&mut p, 12)
+    var m = assay::begin("range")
+    var at_low = 0
+    var at_high = 0
+    var upper = 0
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_f64_range(&mut p, -2.5, 7.5)
+        assay::in_range_f64(&mut m, x, -2.5, 7.5, "value")
+        if x == -2.5 { at_low = at_low + 1 }
+        if x == 7.5 { at_high = at_high + 1 }
+        if x > 2.5 { upper = upper + 1 }
+    }
+    assay::ge_i32(&mut m, at_low, 100, "exactly low")
+    assay::ge_i32(&mut m, at_high, 100, "exactly high")
+    assay::in_range_i32(&mut m, upper, 1700, 2300, "about half above the middle")
+    return assay::end(&m)
+}
+
+fn test_gen_f64_range_degenerate_bounds() -> bool {
+    var p = assay::prop_begin("range", 200)
+    assay::prop_seed(&mut p, 13)
+    var m = assay::begin("range")
+    while assay::prop_next(&mut p) {
+        assay::eq_f64(&mut m, assay::gen_f64_range(&mut p, 3.0, 3.0), 3.0, "single value")
+        assay::eq_f64(&mut m, assay::gen_f64_range(&mut p, 5.0, 1.0), 5.0, "reversed gives low")
+        assay::eq_f64(&mut m, assay::gen_f64_range(&mut p, nan(), 1.0), nan(), "NaN low gives low")
+        assay::eq_f64(&mut m, assay::gen_f64_range(&mut p, 1.0, nan()), 1.0, "NaN high gives low")
+        let wide = assay::gen_f64_range(&mut p, -1.7976931348623157e308, 1.7976931348623157e308)
+        assay::check(&mut m, wide == wide && wide != inf() && wide != -inf(), "the widest finite range stays finite")
+        let open = assay::gen_f64_range(&mut p, 0.0, inf())
+        assay::ge_f64(&mut m, open, 0.0, "an infinite bound stays in range")
+    }
+    return assay::end(&m)
+}
+
+fn test_gen_bytes_respects_max_len_and_size() -> bool {
+    var p = assay::prop_begin("bytes", 1000)
+    assay::prop_seed(&mut p, 14)
+    var m = assay::begin("bytes")
+    var first_len = -1
+    var early: i64 = 0
+    var late: i64 = 0
+    var case = 0
+    var nul = 0
+    var top = 0
+    var longest = 0
+    while assay::prop_next(&mut p) {
+        let s = assay::gen_bytes(&mut p, 50)
+        assay::le_i32(&mut m, len(s), 50, "length")
+        if first_len < 0 {
+            first_len = len(s)
+        }
+        if case < 200 {
+            early = early + (len(s) as i64)
+        }
+        if case >= 800 {
+            late = late + (len(s) as i64)
+        }
+        for c in s {
+            if c == 0 { nul = nul + 1 }
+            if c == 255 { top = top + 1 }
+        }
+        if len(s) > longest {
+            longest = len(s)
+        }
+        case = case + 1
+    }
+    assay::eq_i32(&mut m, first_len, 0, "size 0 gives an empty string")
+    assay::lt_i64(&mut m, early * 3, late, "later cases are longer")
+    assay::eq_i32(&mut m, longest, 50, "the cap is reached")
+    assay::ge_i32(&mut m, nul, 100, "NUL is common")
+    assay::ge_i32(&mut m, top, 100, "255 is common")
+    return assay::end(&m)
+}
+
+fn test_gen_bytes_zero_or_negative_max_len() -> bool {
+    var p = assay::prop_begin("bytes", 100)
+    assay::prop_seed(&mut p, 15)
+    var m = assay::begin("bytes")
+    while assay::prop_next(&mut p) {
+        let a = assay::gen_bytes(&mut p, 0)
+        let c = assay::gen_bytes(&mut p, -3)
+        let d = assay::gen_i64s(&mut p, 0, 9, 0)
+        let e = assay::gen_utf8(&mut p, -1)
+        assay::eq_i32(&mut m, len(a) + len(c) + len(d) + len(e), 0, "all empty")
+    }
+    return assay::end(&m)
+}
+
+fn test_gen_from_uses_only_the_alphabet() -> bool {
+    var p = assay::prop_begin("alphabet", 500)
+    assay::prop_seed(&mut p, 16)
+    var m = assay::begin("alphabet")
+    var counts: [i64] = seq_new()
+    for i in 0..256 {
+        push(counts, 0)
+    }
+    while assay::prop_next(&mut p) {
+        let s = assay::gen_from(&mut p, &b("ab,\n"), 30)
+        assay::le_i32(&mut m, len(s), 30, "length")
+        for c in s {
+            counts[c] = counts[c] + 1
+        }
+        let none = assay::gen_from(&mut p, &b(""), 30)
+        assay::eq_i32(&mut m, len(none), 0, "empty alphabet")
+    }
+    var others: i64 = 0
+    for i in 0..256 {
+        if i != 'a' && i != 'b' && i != ',' && i != '\n' {
+            others = others + counts[i]
+        }
+    }
+    assay::eq_i64(&mut m, others, 0, "no other byte")
+    assay::gt_i64(&mut m, counts['a'], 500, "a")
+    assay::gt_i64(&mut m, counts['b'], 500, "b")
+    assay::gt_i64(&mut m, counts[','], 500, "comma")
+    assay::gt_i64(&mut m, counts['\n'], 500, "newline")
+    return assay::end(&m)
+}
+
+fn test_gen_ascii_is_printable_and_complete() -> bool {
+    var p = assay::prop_begin("ascii", 1000)
+    assay::prop_seed(&mut p, 17)
+    var m = assay::begin("ascii")
+    var seen: [i64] = seq_new()
+    for i in 0..128 {
+        push(seen, 0)
+    }
+    var bad = 0
+    while assay::prop_next(&mut p) {
+        let s = assay::gen_ascii(&mut p, 40)
+        for c in s {
+            if c < 32 || c > 126 {
+                bad = bad + 1
+            } else {
+                seen[c] = seen[c] + 1
+            }
+        }
+    }
+    assay::eq_i32(&mut m, bad, 0, "only printable ASCII")
+    var missing = 0
+    for c in 32..127 {
+        if seen[c] == 0 {
+            missing = missing + 1
+        }
+    }
+    assay::eq_i32(&mut m, missing, 0, "all 95 printable characters appear")
+    return assay::end(&m)
+}
+
+fn test_gen_utf8_is_valid_and_of_mixed_width() -> bool {
+    var p = assay::prop_begin("utf8", 1500)
+    assay::prop_seed(&mut p, 18)
+    var m = assay::begin("utf8")
+    var one = 0
+    var two = 0
+    var three = 0
+    var four = 0
+    var first_three = 0
+    var last_four = 0
+    while assay::prop_next(&mut p) {
+        let s = assay::gen_utf8(&mut p, 20)
+        assay::check(&mut m, is_utf8(s), "valid UTF-8")
+        var chars = 0
+        var i = 0
+        while i < len(s) {
+            let c = s[i]
+            if c < 128 {
+                one = one + 1
+                i = i + 1
+            } else if c < 224 {
+                two = two + 1
+                i = i + 2
+            } else if c < 240 {
+                three = three + 1
+                // U+0800 is E0 A0 80.
+                if c == 224 && i + 2 < len(s) && s[i + 1] == 160 && s[i + 2] == 128 {
+                    first_three = first_three + 1
+                }
+                i = i + 3
+            } else {
+                four = four + 1
+                // U+10FFFF is F4 8F BF BF.
+                if c == 244 && i + 3 < len(s) && s[i + 1] == 143 && s[i + 2] == 191 && s[i + 3] == 191 {
+                    last_four = last_four + 1
+                }
+                i = i + 4
+            }
+            chars = chars + 1
+        }
+        assay::le_i32(&mut m, chars, 20, "code points")
+    }
+    assay::ge_i32(&mut m, one, 2000, "1-byte characters")
+    assay::ge_i32(&mut m, two, 500, "2-byte characters")
+    assay::ge_i32(&mut m, three, 500, "3-byte characters")
+    assay::ge_i32(&mut m, four, 500, "4-byte characters")
+    assay::ge_i32(&mut m, first_three, 10, "U+0800, the first 3-byte code point")
+    assay::ge_i32(&mut m, last_four, 10, "U+10FFFF, the last code point")
+    return assay::end(&m)
+}
+
+fn test_gen_i64s_lengths_and_elements() -> bool {
+    var p = assay::prop_begin("lists", 1000)
+    assay::prop_seed(&mut p, 19)
+    assay::prop_max_size(&mut p, 40)
+    var m = assay::begin("lists")
+    var total_len: i64 = 0
+    var longest = 0
+    while assay::prop_next(&mut p) {
+        let xs = assay::gen_i64s(&mut p, -5, 5, 1000)
+        for x in xs {
+            assay::in_range_i64(&mut m, x, -5, 5, "element")
+        }
+        total_len = total_len + (len(xs) as i64)
+        if len(xs) > longest {
+            longest = len(xs)
+        }
+        let ys = assay::gen_i32s(&mut p, 3, 4, 2)
+        assay::le_i32(&mut m, len(ys), 2, "capped by max_len")
+        for y in ys {
+            assay::in_range_i32(&mut m, y, 3, 4, "i32 element")
+        }
+    }
+    // The size averages 20 over the run, and lengths average half the size.
+    assay::in_range_i64(&mut m, total_len, 7000, 13000, "mean length about 10")
+    assay::gt_i32(&mut m, longest, 40, "long lists occur")
+    return assay::end(&m)
+}
+
+fn test_gen_permutation_is_a_permutation() -> bool {
+    var p = assay::prop_begin("permutations", 500)
+    assay::prop_seed(&mut p, 20)
+    var m = assay::begin("permutations")
+    var moved = 0
+    while assay::prop_next(&mut p) {
+        let v = assay::gen_permutation(&mut p, 12)
+        assay::eq_i32(&mut m, len(v), 12, "length")
+        var seen: [i64] = seq_new()
+        for i in 0..12 {
+            push(seen, 0)
+        }
+        for x in v {
+            if assay::in_range_i32(&mut m, x, 0, 11, "element") {
+                seen[x] = seen[x] + 1
+            }
+        }
+        for i in 0..12 {
+            assay::eq_i64(&mut m, seen[i], 1, "each index once")
+        }
+        if v[0] != 0 {
+            moved = moved + 1
+        }
+    }
+    assay::in_range_i32(&mut m, moved, 420, 490, "the first element moves 11 times in 12")
+    return assay::end(&m)
+}
+
+fn test_gen_permutation_is_uniform_over_three() -> bool {
+    var p = assay::prop_begin("permutations", 6000)
+    assay::prop_seed(&mut p, 21)
+    var counts: [i64] = seq_new()
+    for i in 0..27 {
+        push(counts, 0)
+    }
+    while assay::prop_next(&mut p) {
+        let v = assay::gen_permutation(&mut p, 3)
+        let code = v[0] * 9 + v[1] * 3 + v[2]
+        counts[code] = counts[code] + 1
+    }
+    var m = assay::begin("uniform")
+    var kinds = 0
+    for i in 0..27 {
+        if counts[i] > 0 {
+            kinds = kinds + 1
+            assay::in_range_i64(&mut m, counts[i], 850, 1150, "about a sixth each")
+        }
+    }
+    assay::eq_i32(&mut m, kinds, 6, "all six orders")
+    return assay::end(&m)
+}
+
+fn test_gen_permutation_small_counts() -> bool {
+    var p = assay::prop_begin("permutations", 50)
+    assay::prop_seed(&mut p, 22)
+    var m = assay::begin("small")
+    while assay::prop_next(&mut p) {
+        let none = assay::gen_permutation(&mut p, 0)
+        let negative = assay::gen_permutation(&mut p, -2)
+        let single = assay::gen_permutation(&mut p, 1)
+        assay::eq_i32(&mut m, len(none) + len(negative), 0, "empty")
+        assay::eq_i32(&mut m, len(single), 1, "one element")
+        assay::eq_i32(&mut m, single[0], 0, "which is 0")
+    }
+    return assay::end(&m)
+}
+
+fn test_gen_more_stops_at_max_len() -> bool {
+    var p = assay::prop_begin("more", 300)
+    assay::prop_seed(&mut p, 23)
+    assay::prop_max_size(&mut p, 1000)
+    var m = assay::begin("more")
+    var full = 0
+    while assay::prop_next(&mut p) {
+        var n = 0
+        while assay::gen_more(&mut p, n, 5) {
+            n = n + 1
+        }
+        assay::le_i32(&mut m, n, 5, "count")
+        if n == 5 {
+            full = full + 1
+        }
+        assay::is_false(&mut m, assay::gen_more(&mut p, 5, 5), "at the cap")
+        assay::is_false(&mut m, assay::gen_more(&mut p, 0, 0), "cap of zero")
+    }
+    assay::ge_i32(&mut m, full, 20, "the cap is reached")
+    return assay::end(&m)
+}
+
+fn test_replay_reproduces_the_generated_values() -> bool {
+    // The final showing run must produce the same values as the run that
+    // was recorded, for every kind of generator.
+    var p = assay::prop_begin("replay", 30)
+    assay::prop_seed(&mut p, 24)
+    assay::prop_shrink_limit(&mut p, 0)
+    var first: bytes = seq_new()
+    var second: bytes = seq_new()
+    var runs = 0
+    while assay::prop_next(&mut p) {
+        var sig: bytes = seq_new()
+        std::append_i64_decimal(&mut sig, assay::gen_i64(&mut p, i64_min(), i64_max()))
+        push(sig, ' ')
+        std::append_f64(&mut sig, assay::gen_f64(&mut p))
+        push(sig, ' ')
+        std::append_f64(&mut sig, assay::gen_f64_range(&mut p, -1.0, 1.0))
+        push(sig, ' ')
+        std::append_bytes(&mut sig, &assay::gen_utf8(&mut p, 20))
+        std::append_bytes(&mut sig, &assay::gen_bytes(&mut p, 20))
+        std::append_bytes(&mut sig, &assay::gen_ascii(&mut p, 20))
+        let perm = assay::gen_permutation(&mut p, 6)
+        for x in perm {
+            std::append_i64_decimal(&mut sig, x as i64)
+        }
+        let xs = assay::gen_i64s(&mut p, -99, 99, 20)
+        for x in xs {
+            std::append_i64_decimal(&mut sig, x)
+            push(sig, ',')
+        }
+        runs = runs + 1
+        if runs == 30 {
+            first = sig
+            assay::prop_result(&mut p, false)
+        } else if runs == 31 {
+            second = sig
+            assay::prop_result(&mut p, false)
+        } else {
+            assay::prop_result(&mut p, true)
+        }
+    }
+    var m = assay::begin("replay")
+    assay::eq_i32(&mut m, runs, 31, "30 cases and the showing")
+    assay::gt_i32(&mut m, len(first), 20, "a non-trivial case")
+    assay::eq_bytes(&mut m, &second, &first, "the replayed case")
+    return assay::end(&m)
+}
+
+// ---------------------------------------------------------------------------
+// Benchmarks
+// ---------------------------------------------------------------------------
+
+fn ms5(a: i64, c: i64, d: i64, e: i64, f: i64) -> [i64] {
+    var v: [i64] = seq_new()
+    push(v, a)
+    push(v, c)
+    push(v, d)
+    push(v, e)
+    push(v, f)
+    return v
+}
+
+fn test_bench_stats_of_recorded_samples() -> bool {
+    // 1000 iterations in 100, 102, 98, 101 and 99 ms: 98 to 102 us each.
+    let bn = assay::bench_from_samples("recorded", 1000, &ms5(100, 102, 98, 101, 99))
+    let s = assay::bench_stats(&bn)
+    var m = assay::begin("stats")
+    assay::eq_i32(&mut m, s.samples, 5, "samples")
+    assay::eq_i64(&mut m, s.iters, 1000, "iterations")
+    assay::eq_f64(&mut m, s.min_ns, 98000.0, "min")
+    assay::eq_f64(&mut m, s.median_ns, 100000.0, "median")
+    assay::eq_f64(&mut m, s.mean_ns, 100000.0, "mean")
+    // The sample standard deviation of 98..102 is sqrt(10 / 4) thousand ns.
+    assay::near_f64(&mut m, s.stddev_ns, 1581.1388300841897, 1.0e-9, "stddev")
+    return assay::end(&m)
+}
+
+fn test_bench_stats_even_count_and_single_sample() -> bool {
+    var four: [i64] = seq_new()
+    push(four, 40)
+    push(four, 10)
+    push(four, 30)
+    push(four, 20)
+    let a = assay::bench_stats(&assay::bench_from_samples("even", 10, &four))
+    var one: [i64] = seq_new()
+    push(one, 7)
+    let c = assay::bench_stats(&assay::bench_from_samples("single", 7, &one))
+    let none: [i64] = seq_new()
+    let d = assay::bench_stats(&assay::bench_from_samples("none", 5, &none))
+    var m = assay::begin("stats")
+    assay::eq_f64(&mut m, a.median_ns, 2500000.0, "median of four is the mean of the middle two")
+    assay::eq_f64(&mut m, a.min_ns, 1000000.0, "min")
+    assay::eq_f64(&mut m, c.median_ns, 1000000.0, "single sample")
+    assay::eq_f64(&mut m, c.stddev_ns, 0.0, "no deviation from one sample")
+    assay::eq_i32(&mut m, d.samples, 0, "no samples")
+    assay::eq_f64(&mut m, d.median_ns + d.min_ns + d.mean_ns + d.stddev_ns, 0.0, "all zero")
+    return assay::end(&m)
+}
+
+fn test_bench_from_samples_clamps_iterations() -> bool {
+    var one: [i64] = seq_new()
+    push(one, 3)
+    let s = assay::bench_stats(&assay::bench_from_samples("clamped", 0, &one))
+    return s.iters == 1 && s.median_ns == 3000000.0
+}
+
+fn test_bench_report_text() -> bool {
+    let bn = assay::bench_from_samples("parse line", 1000, &ms5(100, 102, 98, 101, 99))
+    var w: bytes = seq_new()
+    ln(&mut w, "bench parse line: 100.00 us/iter (median of 5 samples x 1000 iterations)")
+    ln(&mut w, "  min 98.00 us, mean 100.00 us, stddev 1.58 us (1.6%)")
+    return bench_report_is(&bn, &w)
+}
+
+fn test_bench_report_units() -> bool {
+    var m = assay::begin("units")
+    var out: bytes = seq_new()
+    // 50 ms over 2 000 000 iterations is 25 ns each.
+    assay::bench_report(&assay::bench_from_samples("ns", 2000000, &ms5(50, 50, 50, 50, 50)), &mut out)
+    assay::starts_with_str(&mut m, &out, "bench ns: 25.00 ns/iter (median of 5 samples x 2000000 iterations)\n  min 25.00 ns, mean 25.00 ns, stddev 0.00 ns (0.0%)\n", "nanoseconds")
+    out = seq_new()
+    assay::bench_report(&assay::bench_from_samples("ms", 4, &ms5(50, 50, 50, 50, 50)), &mut out)
+    assay::starts_with_str(&mut m, &out, "bench ms: 12.50 ms/iter (median of 5 samples x 4 iterations)\n", "milliseconds")
+    out = seq_new()
+    var slow: [i64] = seq_new()
+    push(slow, 2500)
+    assay::bench_report(&assay::bench_from_samples("s", 1, &slow), &mut out)
+    assay::eq_str(&mut m, &out, "bench s: 2.50 s/iter (median of 1 sample x 1 iteration)\n  min 2.50 s, mean 2.50 s, stddev 0.00 ns (0.0%)\n", "seconds, singular counts")
+    return assay::end(&m)
+}
+
+fn test_bench_report_throughput() -> bool {
+    // 100 us per iteration: 10 000 iterations a second.
+    var bn = assay::bench_from_samples("copy", 1000, &ms5(100, 100, 100, 100, 100))
+    assay::bench_bytes(&mut bn, 4096)
+    var w: bytes = seq_new()
+    ln(&mut w, "bench copy: 100.00 us/iter (median of 5 samples x 1000 iterations)")
+    ln(&mut w, "  min 100.00 us, mean 100.00 us, stddev 0.00 ns (0.0%)")
+    ln(&mut w, "  throughput: 40.96 MB/s")
+    var m = assay::begin("throughput")
+    assay::check(&mut m, bench_report_is(&bn, &w), "bytes")
+    assay::bench_items(&mut bn, 50)
+    var out: bytes = seq_new()
+    assay::bench_report(&bn, &mut out)
+    assay::ends_with_str(&mut m, &out, "  throughput: 500.00k items/s, 40.96 MB/s\n", "items and bytes")
+    var small = assay::bench_from_samples("slow", 1, &ms5(100, 100, 100, 100, 100))
+    assay::bench_items(&mut small, 3)
+    out = seq_new()
+    assay::bench_report(&small, &mut out)
+    assay::ends_with_str(&mut m, &out, "  throughput: 30.00 items/s\n", "no prefix below a thousand")
+    var fast = assay::bench_from_samples("fast", 1000000, &ms5(1, 1, 1, 1, 1))
+    assay::bench_bytes(&mut fast, 5)
+    out = seq_new()
+    assay::bench_report(&fast, &mut out)
+    assay::ends_with_str(&mut m, &out, "  throughput: 5.00 GB/s\n", "giga")
+    return assay::end(&m)
+}
+
+fn test_bench_report_without_samples_or_time() -> bool {
+    let none: [i64] = seq_new()
+    var m = assay::begin("empty")
+    var out: bytes = seq_new()
+    assay::bench_report(&assay::bench_from_samples("nothing", 10, &none), &mut out)
+    assay::eq_str(&mut m, &out, "bench nothing: no samples\n", "no samples")
+    // Batches too fast for the millisecond clock: zero time, no throughput.
+    var zero = assay::bench_from_samples("instant", 10, &ms5(0, 0, 0, 0, 0))
+    assay::bench_items(&mut zero, 5)
+    out = seq_new()
+    assay::bench_report(&zero, &mut out)
+    assay::eq_str(&mut m, &out, "bench instant: 0.00 ns/iter (median of 5 samples x 10 iterations)\n  min 0.00 ns, mean 0.00 ns, stddev 0.00 ns\n", "zero time")
+    return assay::end(&m)
+}
+
+fn test_bench_compare_slower_and_faster() -> bool {
+    let base = assay::bench_from_samples("old", 1000, &ms5(100, 100, 100, 100, 100))
+    let slow = assay::bench_from_samples("new", 1000, &ms5(150, 150, 150, 150, 150))
+    var m = assay::begin("compare")
+    var out: bytes = seq_new()
+    let r = assay::bench_compare(&base, &slow, &mut out)
+    assay::eq_f64(&mut m, r, 1.5, "ratio")
+    assay::eq_str(&mut m, &out, "compare new with old: 1.50x slower (150.00 us against 100.00 us per iteration)\n", "slower")
+    out = seq_new()
+    let back = assay::bench_compare(&slow, &base, &mut out)
+    assay::near_f64(&mut m, back, 0.6666666666666666, 1.0e-12, "inverse ratio")
+    assay::eq_str(&mut m, &out, "compare old with new: 1.50x faster (100.00 us against 150.00 us per iteration)\n", "faster")
+    return assay::end(&m)
+}
+
+fn test_bench_compare_warns_within_noise() -> bool {
+    // 100 against 101 ms samples: the 1% difference is inside the clock's
+    // resolution (1 ms in 100, on each side).
+    let base = assay::bench_from_samples("old", 1000, &ms5(100, 100, 100, 100, 100))
+    let near = assay::bench_from_samples("new", 1000, &ms5(101, 101, 101, 101, 101))
+    var out: bytes = seq_new()
+    let r = assay::bench_compare(&base, &near, &mut out)
+    var w: bytes = seq_new()
+    ln(&mut w, "compare new with old: 1.01x slower (101.00 us against 100.00 us per iteration)")
+    ln(&mut w, "  warning: the difference is within the measurement noise (about 2.0%)")
+    var m = assay::begin("noise")
+    assay::eq_bytes(&mut m, &out, &w, "text")
+    assay::eq_f64(&mut m, r, 1.01, "ratio")
+    return assay::end(&m)
+}
+
+fn test_bench_compare_warns_for_scattered_samples() -> bool {
+    let base = assay::bench_from_samples("old", 10, &ms5(100, 140, 60, 120, 80))
+    let other = assay::bench_from_samples("new", 10, &ms5(120, 150, 90, 130, 110))
+    var out: bytes = seq_new()
+    let r = assay::bench_compare(&base, &other, &mut out)
+    var m = assay::begin("noise")
+    assay::eq_f64(&mut m, r, 1.2, "ratio of medians")
+    assay::contains_str(&mut m, &out, "  warning: the difference is within the measurement noise (about ", "warning")
+    return assay::end(&m)
+}
+
+fn test_bench_compare_without_samples() -> bool {
+    let none: [i64] = seq_new()
+    let empty = assay::bench_from_samples("old", 10, &none)
+    let some = assay::bench_from_samples("new", 10, &ms5(1, 1, 1, 1, 1))
+    let zero = assay::bench_from_samples("zero", 10, &ms5(0, 0, 0, 0, 0))
+    var out: bytes = seq_new()
+    let r = assay::bench_compare(&empty, &some, &mut out)
+    let r2 = assay::bench_compare(&some, &zero, &mut out)
+    var m = assay::begin("compare")
+    assay::eq_f64(&mut m, r + r2, 0.0, "ratio")
+    assay::eq_str(&mut m, &out, "compare new with old: cannot compare (no samples, or a time too small to measure)\ncompare zero with new: cannot compare (no samples, or a time too small to measure)\n", "text")
+    return assay::end(&m)
+}
+
+fn test_bench_runs_calibrates_and_samples() -> bool {
+    var bn = assay::bench_begin("spin")
+    assay::bench_config(&mut bn, 3, 5)
+    var count: i64 = 0
+    var x: i64 = 1
+    let started = net::monotonic_millis()
+    while assay::bench_running(&mut bn) {
+        x = x * 6364136223846793005 + 1442695040888963407
+        assay::bench_keep(&mut bn, x)
+        count = count + 1
+    }
+    let spent = net::monotonic_millis() - started
+    let s = assay::bench_stats(&bn)
+    var m = assay::begin("run")
+    assay::eq_i32(&mut m, s.samples, 3, "samples")
+    assay::gt_i64(&mut m, s.iters, 100, "a cheap body runs many times per sample")
+    assay::ge_i64(&mut m, count, 4 * s.iters, "three samples and the last calibration batch")
+    for ms in bn.samples {
+        assay::ge_i64(&mut m, ms, 3, "each sample lasts about the configured time")
+    }
+    assay::gt_f64(&mut m, s.median_ns, 0.0, "a time was measured")
+    assay::lt_i64(&mut m, spent, 5000, "the whole run is short")
+    assay::is_false(&mut m, assay::bench_running(&mut bn), "stays finished")
+    assay::ne_i64(&mut m, assay::bench_checksum(&bn), 0, "the checksum saw the work")
+    var out: bytes = seq_new()
+    assay::bench_report(&bn, &mut out)
+    assay::starts_with_str(&mut m, &out, "bench spin: ", "report heading")
+    assay::contains_str(&mut m, &out, "\n  checksum: ", "checksum line")
+    return assay::end(&m)
+}
+
+fn test_bench_slow_body_runs_once_per_sample() -> bool {
+    var bn = assay::bench_begin("sleep")
+    assay::bench_config(&mut bn, 2, 5)
+    var count = 0
+    while assay::bench_running(&mut bn) {
+        let r = proc::sleep_ms(12)
+        count = count + 1
+    }
+    let s = assay::bench_stats(&bn)
+    var m = assay::begin("slow")
+    assay::eq_i64(&mut m, s.iters, 1, "one iteration per sample")
+    assay::eq_i32(&mut m, count, 3, "one calibration batch and two samples")
+    assay::in_range_f64(&mut m, s.median_ns, 11000000.0, 200000000.0, "about 12 ms")
+    return assay::end(&m)
+}
+
+fn test_bench_config_clamps() -> bool {
+    var bn = assay::bench_begin("clamped")
+    assay::bench_config(&mut bn, 0, -7)
+    return bn.want_samples == 1 && bn.sample_ms == 1
+}
+
+fn test_bench_keep_and_opaque() -> bool {
+    var bn = assay::bench_begin("sink")
+    var m = assay::begin("sink")
+    assay::eq_i64(&mut m, assay::bench_checksum(&bn), 0, "starts at zero")
+    assay::eq_i64(&mut m, assay::bench_opaque(&bn, 1000), 1000, "opaque is the identity")
+    assay::eq_i64(&mut m, assay::bench_opaque(&bn, i64_min()), i64_min(), "for any value")
+    assay::bench_keep(&mut bn, 5)
+    assay::eq_i64(&mut m, assay::bench_checksum(&bn), 5, "first value")
+    assay::bench_keep(&mut bn, 3)
+    assay::eq_i64(&mut m, assay::bench_checksum(&bn), 163, "rotated left by five, then mixed")
+    let before = assay::bench_checksum(&bn)
+    assay::bench_keep_bytes(&mut bn, &b("abc"))
+    assay::ne_i64(&mut m, assay::bench_checksum(&bn), before, "a buffer changes it")
+    let empty = assay::bench_checksum(&bn)
+    assay::bench_keep_bytes(&mut bn, &b(""))
+    assay::ne_i64(&mut m, assay::bench_checksum(&bn), empty, "an empty buffer is accepted and still rotates")
+    return assay::end(&m)
+}
+
+fn test_bench_keep_wraps_the_top_bits() -> bool {
+    var bn = assay::bench_begin("sink")
+    assay::bench_keep(&mut bn, i64_min())
+    assay::bench_keep(&mut bn, 0)
+    // The top bit rotates round to bit 4.
+    return assay::bench_checksum(&bn) == 16
+}
+
+// ---------------------------------------------------------------------------
+// Work in a child process
+// ---------------------------------------------------------------------------
+
+fn test_child_that_traps_stops() -> bool {
+    var t = assay::begin("traps")
+    if assay::fork_child(&mut t) {
+        let v: [i64] = seq_new()
+        let n = len(v) + 3
+        print(v[n])
+        assay::child_exit(&t)
+    }
+    assay::child_stops(&mut t, "indexing past the end traps")
+    return assay::end(&t)
+}
+
+fn test_child_that_finishes_completes() -> bool {
+    var t = assay::begin("completes")
+    if assay::fork_child(&mut t) {
+        var v: [i64] = seq_new()
+        push(v, 1)
+        assay::eq_i64(&mut t, v[0], 1, "in the child")
+        assay::child_exit(&t)
+    }
+    assay::child_completes(&mut t, "indexing in range does not trap")
+    return assay::end(&t)
+}
+
+fn test_child_stops_fails_when_the_child_completes() -> bool {
+    var t = assay::begin("inner")
+    if assay::fork_child(&mut t) {
+        assay::child_exit(&t)
+    }
+    let r = assay::child_stops(&mut t, "must trap")
+    return !r && report_is(&t, "assay: inner: FAILED (1 of 1 check failed)\n  1) must trap: the child ran to completion; expected it to stop\n")
+}
+
+fn test_child_completes_fails_when_the_child_traps() -> bool {
+    var t = assay::begin("inner")
+    if assay::fork_child(&mut t) {
+        let zero: i64 = len(t.name) as i64 - 5
+        print(7 / zero)
+        assay::child_exit(&t)
+    }
+    let r = assay::child_completes(&mut t, "division")
+    return !r && report_is(&t, "assay: inner: FAILED (1 of 1 check failed)\n  1) division: the child stopped before completing (a trap, an exit or a signal)\n")
+}
+
+fn test_child_exit_code_other_than_through_child_exit_counts_as_stopped() -> bool {
+    var t = assay::begin("exits")
+    if assay::fork_child(&mut t) {
+        let gone = proc::exit_now(0)
+    }
+    assay::child_stops(&mut t, "an early exit is a stop")
+    return assay::end(&t)
+}
+
+fn test_child_assertion_failures_reach_the_parent() -> bool {
+    var t = assay::begin("inner")
+    if assay::fork_child(&mut t) {
+        assay::eq_i64(&mut t, 1, 2, "in the child")
+        assay::child_exit(&t)
+    }
+    let r = assay::child_completes(&mut t, "child work")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: inner: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) child work: the child completed, but its assertions failed:")
+    ln(&mut w, "       assay: inner: FAILED (1 of 1 check failed)")
+    ln(&mut w, "         1) in the child: i64 values differ")
+    ln(&mut w, "              got:  1")
+    ln(&mut w, "              want: 2")
+    ln(&mut w, "              diff: -1 (got - want)")
+    return !r && report_is_bytes(&t, &w)
+}
+
+fn test_child_assertion_without_a_fork_fails() -> bool {
+    var t = assay::begin("inner")
+    let a = assay::child_stops(&mut t, "nothing forked")
+    let c = assay::child_completes(&mut t, "nothing forked either")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: inner: FAILED (2 of 2 checks failed)")
+    ln(&mut w, "  1) nothing forked: no child process: call fork_child first, once per assertion")
+    ln(&mut w, "  2) nothing forked either: no child process: call fork_child first, once per assertion")
+    return !a && !c && report_is_bytes(&t, &w)
+}
+
+fn test_child_twice_in_one_test() -> bool {
+    var t = assay::begin("twice")
+    if assay::fork_child(&mut t) {
+        assay::child_exit(&t)
+    }
+    assay::child_completes(&mut t, "first")
+    if assay::fork_child(&mut t) {
+        let v: bytes = seq_new()
+        let n = len(v) + 1
+        print(v[n])
+        assay::child_exit(&t)
+    }
+    assay::child_stops(&mut t, "second")
+    let forks = t.forks
+    assay::eq_i32(&mut t, forks, 2, "two forks")
+    return assay::end(&t)
+}
+
+fn test_child_runs_only_its_block() -> bool {
+    // A child that forgets child_exit is ended by the assertion that
+    // follows, so the rest of the test runs once, in the parent.
+    let path = scratch_path("once.txt")
+    unlink(&path)
+    var t = assay::begin("once")
+    if assay::fork_child(&mut t) {
+        let nothing = 0
+    }
+    assay::child_completes(&mut t, "ends at the assertion")
+    assay::is_false(&mut t, file_exists(&path), "nobody got here before")
+    assay::check(&mut t, put_file(&path, "x"), "mark")
+    unlink(&path)
+    return assay::end(&t)
+}
+
+fn test_child_exit_outside_a_child_does_nothing() -> bool {
+    var t = assay::begin("parent")
+    assay::child_exit(&t)
+    assay::check(&mut t, true, "still running")
+    return assay::end(&t)
+}
+
+fn test_child_marker_file_is_removed() -> bool {
+    var t = assay::begin("tidy")
+    if assay::fork_child(&mut t) {
+        assay::child_exit(&t)
+    }
+    let path = std::clone_bytes(&t.child_path)
+    assay::child_completes(&mut t, "child")
+    assay::gt_i32(&mut t, len(path), 0, "a marker path was chosen")
+    assay::is_false(&mut t, file_exists(&to_str(path)), "marker removed")
+    return assay::end(&t)
+}
+
+// ---------------------------------------------------------------------------
+// Rows numbered automatically
+// ---------------------------------------------------------------------------
+
+fn test_next_row_numbers_from_zero() -> bool {
+    var t = assay::begin("auto rows")
+    assay::next_row(&mut t, "first")
+    assay::check(&mut t, true, "fine")
+    assay::next_row(&mut t, "second")
+    assay::eq_i64(&mut t, 1, 2, "value")
+    assay::next_row_bytes(&mut t, &b("third\n"))
+    assay::check(&mut t, false, "flag")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: auto rows: FAILED (2 of 3 checks failed)")
+    ln(&mut w, "  1) [row 1: second] value: i64 values differ")
+    ln(&mut w, "       got:  1")
+    ln(&mut w, "       want: 2")
+    ln(&mut w, "       diff: -1 (got - want)")
+    ln(&mut w, "  2) [row 2: third\\n] flag: expected true, got false")
+    ln(&mut w, "  rows: 2 of 3 failed")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_next_row_continues_after_explicit_rows() -> bool {
+    var t = assay::begin("mixed rows")
+    assay::row(&mut t, 40)
+    assay::row(&mut t, 41)
+    assay::next_row(&mut t, "x")
+    assay::check(&mut t, false, "flag")
+    var w: bytes = seq_new()
+    ln(&mut w, "assay: mixed rows: FAILED (1 of 1 check failed)")
+    ln(&mut w, "  1) [row 2: x] flag: expected true, got false")
+    ln(&mut w, "  rows: 1 of 3 failed")
+    return report_is_bytes(&t, &w)
+}
+
+fn test_draws_past_the_stream_limit_are_zero() -> bool {
+    // A run records at most a million choices; later ones are 0, the
+    // simplest value, so a runaway generator loop still ends.
+    var p = assay::prop_begin("endless", 1)
+    assay::prop_seed(&mut p, 31)
+    var early = 0
+    var late = 0
+    var runs = 0
+    while assay::prop_next(&mut p) {
+        for i in 0..1000100 {
+            let x = assay::gen_uniform_i64(&mut p, 0, 9)
+            if x != 0 {
+                if i < 1000000 {
+                    early = early + 1
+                } else {
+                    late = late + 1
+                }
+            }
+        }
+        var n = 0
+        while assay::gen_more(&mut p, n, 2000000000) {
+            n = n + 1
+        }
+        if n != 0 {
+            late = late + 1
+        }
+        runs = runs + 1
+        assay::prop_result(&mut p, true)
+    }
+    var m = assay::begin("limit")
+    assay::eq_i32(&mut m, runs, 1, "runs")
+    assay::in_range_i32(&mut m, early, 890000, 910000, "nine in ten draws below the limit are not zero")
+    assay::eq_i32(&mut m, late, 0, "draws past the limit")
+    return assay::end(&m)
+}
+
+fn test_a_run_without_a_result_counts_as_passed() -> bool {
+    var p = assay::prop_begin("silent", 5)
+    assay::prop_seed(&mut p, 1)
+    var runs = 0
+    while assay::prop_next(&mut p) {
+        let x = assay::gen_bool(&mut p)
+        runs = runs + 1
+    }
+    return runs == 5 && !assay::prop_failed(&p) && prop_report_is(&p, &b("assay: silent: ok (5 cases, seed 1)\n"))
+}

@@ -1,0 +1,13 @@
+name:assay
+version:0.1.0
+description:A testing toolkit: assertions that explain failures, table rows, golden files, property tests with generators and shrinking, and micro-benchmarks.
+license:MIT OR Apache-2.0
+category:testing
+keyword:testing
+keyword:assertions
+keyword:property-testing
+keyword:shrinking
+keyword:golden-files
+keyword:snapshot
+keyword:benchmark
+keyword:diff

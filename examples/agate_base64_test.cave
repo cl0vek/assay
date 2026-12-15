@@ -1,0 +1,200 @@
+// A slice of agate's own test file (agate/tests/agate_test.cave, the base64
+// encoding tests and the helpers they use), rewritten with assay. The
+// original is unchanged; this copy exists to compare the two styles.
+//
+//     cave test examples/agate_base64_test.cave --dep assay=src --dep agate=../agate/src
+//
+// What changed:
+//   - `e64`, `d64` and `x64` returned a bool and printed at most the bytes
+//     they got. They now record into a Check, so a failure names the row,
+//     shows both strings escaped and marks the first difference.
+//   - `kind(e) -> i32` and `fails(r, want)` existed because enums have no
+//     `==`. The error is now compared as its message text.
+//   - The `&&` chains became rows: every row runs, and the report says how
+//     many failed.
+//   - The fixed-seed `fill(n, seed)` round trip became a property with
+//     generated inputs that shrinks a failing input.
+
+use std::Result
+use agate::Base64
+use agate::DecodeError
+use assay::Check
+
+fn hx(text: &str) -> bytes {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    match agate::hex_decode(&src, &mut out) {
+        Ok(n) => { }
+        Err(e) => { let x = proc::exit_now(90) }
+    }
+    return out
+}
+
+fn b64_variant(i: i32) -> Base64 {
+    if i == 0 { return Base64::Standard }
+    if i == 1 { return Base64::StandardNoPad }
+    if i == 2 { return Base64::UrlSafe }
+    return Base64::UrlSafeNoPad
+}
+
+// base64_encode(text) == want
+fn e64(t: &mut Check, variant: Base64, text: &str, want: &str) {
+    assay::next_row(t, text)
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    agate::base64_encode(variant, &src, &mut out)
+    assay::eq_str(t, &out, want, "encoded")
+}
+
+// base64_decode(text) is Ok, yields `want`, and reports its length.
+fn d64(t: &mut Check, variant: Base64, text: &str, want: &str) {
+    assay::next_row(t, text)
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    assay::ok_i32(t, agate::base64_decode(variant, &src, &mut out), len(want), "decoded length")
+    assay::eq_str(t, &out, want, "decoded")
+}
+
+// base64_decode(text) fails with `want` and leaves `out` alone.
+fn x64(t: &mut Check, variant: Base64, text: &str, want: DecodeError) {
+    assay::next_row(t, text)
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "keep")
+    var wanted: bytes = seq_new()
+    agate::append_decode_error(&mut wanted, want)
+    match agate::base64_decode(variant, &src, &mut out) {
+        Ok(n) => {
+            assay::note_i64(t, "decoded bytes", n as i64)
+            assay::fail_bytes(t, "expected the error", &wanted)
+        }
+        Err(e) => {
+            var msg: bytes = seq_new()
+            agate::append_decode_error(&mut msg, e)
+            assay::eq_bytes(t, &msg, &wanted, "error")
+        }
+    }
+    assay::eq_str(t, &out, "keep", "output untouched")
+}
+
+// RFC 4648 section 10.
+fn test_base64_rfc4648_vectors_encode() -> bool {
+    var t = assay::begin("RFC 4648 encode")
+    e64(&mut t, Base64::Standard, "", "")
+    e64(&mut t, Base64::Standard, "f", "Zg==")
+    e64(&mut t, Base64::Standard, "fo", "Zm8=")
+    e64(&mut t, Base64::Standard, "foo", "Zm9v")
+    e64(&mut t, Base64::Standard, "foob", "Zm9vYg==")
+    e64(&mut t, Base64::Standard, "fooba", "Zm9vYmE=")
+    e64(&mut t, Base64::Standard, "foobar", "Zm9vYmFy")
+    return assay::end(&t)
+}
+
+// RFC 4648 section 10.
+fn test_base64_rfc4648_vectors_decode() -> bool {
+    var t = assay::begin("RFC 4648 decode")
+    d64(&mut t, Base64::Standard, "", "")
+    d64(&mut t, Base64::Standard, "Zg==", "f")
+    d64(&mut t, Base64::Standard, "Zm8=", "fo")
+    d64(&mut t, Base64::Standard, "Zm9v", "foo")
+    d64(&mut t, Base64::Standard, "Zm9vYg==", "foob")
+    d64(&mut t, Base64::Standard, "Zm9vYmE=", "fooba")
+    d64(&mut t, Base64::Standard, "Zm9vYmFy", "foobar")
+    return assay::end(&t)
+}
+
+// The same vectors with the padding removed (RFC 4648 section 3.2).
+fn test_base64_no_pad_vectors() -> bool {
+    var t = assay::begin("no padding")
+    assay::section(&mut t, "encode")
+    e64(&mut t, Base64::StandardNoPad, "", "")
+    e64(&mut t, Base64::StandardNoPad, "f", "Zg")
+    e64(&mut t, Base64::StandardNoPad, "fo", "Zm8")
+    e64(&mut t, Base64::StandardNoPad, "foo", "Zm9v")
+    e64(&mut t, Base64::StandardNoPad, "foob", "Zm9vYg")
+    e64(&mut t, Base64::UrlSafeNoPad, "fooba", "Zm9vYmE")
+    assay::section(&mut t, "decode")
+    d64(&mut t, Base64::StandardNoPad, "Zg", "f")
+    d64(&mut t, Base64::StandardNoPad, "Zm8", "fo")
+    d64(&mut t, Base64::StandardNoPad, "Zm9v", "foo")
+    d64(&mut t, Base64::UrlSafeNoPad, "Zm9vYg", "foob")
+    d64(&mut t, Base64::UrlSafeNoPad, "Zm9vYmE", "fooba")
+    return assay::end(&t)
+}
+
+fn test_base64_invalid_byte_offsets() -> bool {
+    var t = assay::begin("invalid bytes")
+    x64(&mut t, Base64::Standard, "!m9v", DecodeError::InvalidByte(0))
+    x64(&mut t, Base64::Standard, "Zm9vY*Fy", DecodeError::InvalidByte(5))
+    x64(&mut t, Base64::Standard, "Zm9vYmF.", DecodeError::InvalidByte(7))
+    x64(&mut t, Base64::Standard, "Zg.=", DecodeError::InvalidByte(2))
+    x64(&mut t, Base64::Standard, "Zm9v\x00", DecodeError::InvalidByte(4))
+    x64(&mut t, Base64::Standard, "Zm9v\xc3\xa9", DecodeError::InvalidByte(4))
+    return assay::end(&t)
+}
+
+fn test_base64_strict_rejects_white_space() -> bool {
+    var t = assay::begin("white space")
+    x64(&mut t, Base64::Standard, "Zm9v\n", DecodeError::InvalidByte(4))
+    x64(&mut t, Base64::Standard, "Zm 9v", DecodeError::InvalidByte(2))
+    x64(&mut t, Base64::Standard, " Zm9v", DecodeError::InvalidByte(0))
+    x64(&mut t, Base64::Standard, "Zm9v\r\nYmFy", DecodeError::InvalidByte(4))
+    return assay::end(&t)
+}
+
+fn test_base64_url_safe_alphabet_differs_in_62_and_63() -> bool {
+    let src = hx("fbff")
+    var std_out: bytes = seq_new()
+    var url_out: bytes = seq_new()
+    var url_nopad: bytes = seq_new()
+    agate::base64_encode(Base64::Standard, &src, &mut std_out)
+    agate::base64_encode(Base64::UrlSafe, &src, &mut url_out)
+    agate::base64_encode(Base64::UrlSafeNoPad, &src, &mut url_nopad)
+    var t = assay::begin("alphabets")
+    assay::eq_str(&mut t, &std_out, "+/8=", "standard")
+    assay::eq_str(&mut t, &url_out, "-_8=", "URL-safe")
+    assay::eq_str(&mut t, &url_nopad, "-_8", "URL-safe, no padding")
+    return assay::end(&t)
+}
+
+fn test_base64_encode_appends_to_existing_output() -> bool {
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "data:")
+    let src = std::bytes_from_str("hi")
+    agate::base64_encode(Base64::Standard, &src, &mut out)
+    agate::base64_encode(Base64::StandardNoPad, &src, &mut out)
+    var t = assay::begin("append")
+    assay::eq_str(&mut t, &out, "data:aGk=aGk", "output")
+    return assay::end(&t)
+}
+
+fn test_base64_decode_appends_and_counts_only_new_bytes() -> bool {
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "say ")
+    let src = std::bytes_from_str("aGk=")
+    var t = assay::begin("append")
+    assay::ok_i32(&mut t, agate::base64_decode(Base64::Standard, &src, &mut out), 2, "new bytes")
+    assay::eq_str(&mut t, &out, "say hi", "output")
+    return assay::end(&t)
+}
+
+// Any input, every variant: the encoding has the predicted length, decodes
+// back to the input, and fits the predicted maximum. The original looped
+// over `fill(n, n + v)` for n in 0..71.
+fn test_base64_round_trip() -> bool {
+    var p = assay::prop_begin("base64 round trip", 300)
+    while assay::prop_next(&mut p) {
+        let v = assay::gen_index(&mut p, 4)
+        let src = assay::gen_bytes(&mut p, 70)
+        var t = assay::begin("round trip")
+        var enc: bytes = seq_new()
+        agate::base64_encode(b64_variant(v), &src, &mut enc)
+        assay::eq_i64(&mut t, len(enc) as i64, agate::base64_encoded_len(b64_variant(v), len(src)), "encoded length")
+        var dec: bytes = seq_new()
+        assay::ok_i32(&mut t, agate::base64_decode(b64_variant(v), &enc, &mut dec), len(src), "decoded length")
+        assay::eq_bytes(&mut t, &dec, &src, "decoded")
+        assay::ge_i32(&mut t, agate::base64_decoded_len_max(len(enc)), len(src), "predicted maximum")
+        assay::prop_check(&mut p, &t)
+    }
+    return assay::prop_end(&p)
+}
